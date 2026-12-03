@@ -514,6 +514,120 @@ describe("makeAnchoredBrowserCompaction — 단위 계약", () => {
     expect(res.droppedCount).toBe(1);
     expect(res.recap).toContain("14,800,000원");
   });
+
+  it("무세션(sessionId 미지정) 교차 대화 오염 차단: tail ['네','좋아요'] 겹침 시 대화 A 앵커가 대화 B로 유입되지 않는다", async () => {
+    const compaction = makeAnchoredBrowserCompaction();
+
+    const convA: ChatMessage[] = [
+      { role: "user", content: "목표: 고객사 A 제안서(work/secretA.md) 작성. 총예산 12,500,000원 확정." },
+      { role: "assistant", content: "반영했습니다." },
+      { role: "user", content: "네" },
+      { role: "assistant", content: "좋아요" },
+    ];
+    const rA = await compaction.compact({ messages: convA, keepTail: 2, targetTokens: 800 });
+    expect(rA.recap).toContain("12,500,000원");
+    expect(rA.recap).toContain("work/secretA.md");
+
+    // 무관한 대화 B: 중간/후반에 '네', '좋아요'가 우연히 겹치지만 prev.tailSigs의 연속 접두사가 아님
+    const convB: ChatMessage[] = [
+      { role: "user", content: "오늘 점심 뭐 먹지" },
+      { role: "assistant", content: "김치찌개" },
+      { role: "user", content: "네" },
+      { role: "assistant", content: "좋아요" },
+    ];
+    const rB = await compaction.compact({ messages: convB, keepTail: 1, targetTokens: 800 });
+    expect(rB.droppedCount).toBe(3);
+    expect(rB.recap).toContain("오늘 점심 뭐 먹지");
+    expect(rB.recap).not.toContain("12,500,000원");
+    expect(rB.recap).not.toContain("work/secretA.md");
+    expect(rB.recap).not.toContain("secretA");
+    expect(rB.recap).toContain("3 earlier messages compacted");
+
+    // 동일하게 1개만 접두사로 겹치는 경우도 차단 검증 (A 재압축 후 ['네', '김치찌개', ...])
+    await compaction.compact({ messages: convA, keepTail: 2, targetTokens: 800 });
+    const convC: ChatMessage[] = [
+      { role: "user", content: "네" },
+      { role: "assistant", content: "김치찌개" },
+      { role: "user", content: "오늘 저녁 메뉴 추천해줘" },
+      { role: "assistant", content: "된장찌개" },
+    ];
+    const rC = await compaction.compact({ messages: convC, keepTail: 1, targetTokens: 800 });
+    expect(rC.recap).not.toContain("12,500,000원");
+    expect(rC.recap).not.toContain("work/secretA.md");
+    expect(rC.recap).toContain("3 earlier messages compacted");
+
+    // 반대로 prev.tailSigs(['네','좋아요'])가 연속 접두사로 일치하는 진짜 연속 압축은 A 앵커를 정상 상속
+    await compaction.compact({ messages: convA, keepTail: 2, targetTokens: 800 });
+    const convACont: ChatMessage[] = [
+      { role: "user", content: "네" },
+      { role: "assistant", content: "좋아요" },
+      { role: "user", content: "제약조건: 외부 클라우드 전송 금지." },
+      { role: "assistant", content: "확인했습니다." },
+    ];
+    const rACont = await compaction.compact({ messages: convACont, keepTail: 1, targetTokens: 800 });
+    expect(rACont.recap).toContain("12,500,000원");
+    expect(rACont.recap).toContain("work/secretA.md");
+    expect(rACont.recap).toContain("외부 클라우드 전송 금지");
+  });
+
+  it("resolvePrevState: loadState 타임아웃 후 다음 호출에서 loadState를 재시도하여 영속 상태를 복원한다", async () => {
+    let persisted: AnchoredCompactionState | undefined;
+    const seeder = makeAnchoredBrowserCompaction({
+      saveState: (st) => {
+        persisted = st;
+      },
+    });
+    await seeder.compact({
+      messages: [
+        { role: "user", content: "제안서(work/retry-state.md) 총예산 12,500,000원 확정." },
+        { role: "assistant", content: "확인했습니다." },
+        { role: "user", content: "tail-retry" },
+      ],
+      keepTail: 1,
+      targetTokens: 800,
+    });
+    expect(persisted).toBeDefined();
+
+    let attempts = 0;
+    const c = makeAnchoredBrowserCompaction({
+      loadStateTimeoutMs: 30,
+      loadState: async () => {
+        attempts++;
+        if (attempts === 1) {
+          // 1차 호출은 타임아웃 유발
+          return new Promise<AnchoredCompactionState | undefined>(() => {});
+        }
+        return persisted;
+      },
+    });
+
+    // 1차 호출: loadState 타임아웃 -> externalLoaded 미설정
+    const r1 = await c.compact({
+      messages: [
+        { role: "user", content: "임시 질문" },
+        { role: "user", content: "tail-1" },
+      ],
+      keepTail: 1,
+      targetTokens: 800,
+    });
+    expect(r1.droppedCount).toBe(1);
+    expect(attempts).toBe(1);
+
+    // 2차 호출(다른 세션 키): loadState가 재시도되어 영속 상태를 복원
+    const r2 = await c.compact({
+      sessionId: "sess-retry",
+      messages: [
+        { role: "user", content: "예산 수정: 12,500,000원에서 14,800,000원으로 확정." },
+        { role: "user", content: "tail-2" },
+      ],
+      keepTail: 1,
+      targetTokens: 800,
+    });
+    expect(attempts).toBe(2);
+    expect(r2.recap).toContain("work/retry-state.md");
+    expect(r2.recap).toContain("14,800,000원");
+    expect(r2.recap).not.toContain("12,500,000원");
+  });
 });
 
 describe("startBrowserAgent — CompactionPort 패스스루 통합 계약", () => {
