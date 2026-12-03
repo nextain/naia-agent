@@ -1007,6 +1007,7 @@ describe("browser-agent 워크스페이스 포트 (FE-16)", () => {
       async *chat(_config: ProviderConfig, messages: ChatMessage[], _opts?: ProviderChatOpts): AsyncIterable<ProviderChunk> {
         receivedByProvider.push(messages);
         yield { kind: "text", text: "ok" };
+        yield { kind: "finish" };
       },
     };
 
