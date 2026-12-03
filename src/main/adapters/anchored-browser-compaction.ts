@@ -1,7 +1,7 @@
 // adapters/anchored-browser-compaction — 브라우저(Web Worker) 전용 순수 ES/Web 앵커 압축 어댑터.
 // Node 내장 모듈(fs/path/crypto 등) 및 외부 패키지 의존 0.
 // 한·영 복합 대화에서 최신값 우선(latest-value-wins)으로 구조화 앵커를 추출하고,
-// 결정 번복 시 구값(supersededValues) 재유입을 차단하며, loadState/saveState로 연속 압축 상태를 영속한다.
+// 결정 번복 시 구값(supersededValues) 재유입 차단·원복 지원·세션 격리·연속 압축 상태 영속을 제공한다.
 import type { ChatMessage } from "../domain/chat.js";
 import type { CompactionPort, CompactionRequest, CompactionResult, HandoffBlob } from "../ports/compaction.js";
 
@@ -17,10 +17,18 @@ export interface AnchoredHandoffSections {
 
 export interface AnchoredCompactionState {
   readonly version: 1;
+  readonly sessionId?: string;
   readonly sections: AnchoredHandoffSections;
+  readonly baseSections?: AnchoredHandoffSections;
   readonly lastRecap: string;
   readonly lastHandoff?: HandoffBlob;
   readonly compactedCount: number;
+  readonly baseCompactedCount?: number;
+  readonly headOriginSig?: string;
+  readonly lastHeadLength?: number;
+  readonly lastHeadEndSig?: string;
+  readonly tailSigs?: readonly string[];
+  readonly overrideMap?: Readonly<Record<string, string>>;
   readonly updatedAt: number;
 }
 
@@ -31,9 +39,16 @@ export interface AnchoredBrowserCompactionOptions {
   readonly saveState?: (state: AnchoredCompactionState) => void | Promise<void>;
   /** recap 헤더 접두사(기본: "[Anchored handoff"). */
   readonly headerLabel?: string;
+  /** saveState 최대 대기 시간(ms, 기본 250). 초과 또는 signal abort 시 즉시 압축 결과 반환. */
+  readonly saveStateTimeoutMs?: number;
+  /** loadState 최대 대기 시간(ms, 기본 500). */
+  readonly loadStateTimeoutMs?: number;
 }
 
 const DEFAULT_HEADER_LABEL = "[Anchored handoff";
+const DEFAULT_SAVE_STATE_TIMEOUT_MS = 250;
+const DEFAULT_LOAD_STATE_TIMEOUT_MS = 500;
+const DEFAULT_SESSION_KEY = "__default__";
 
 // 한국어 조사("budget.hwpx를", "docs/curriculum-v2.md로") 및 괄호("(work/proposal.md)")와 결합된 파일 경로를
 // 조사/괄호 없이 순수 경로만 추출한다.
@@ -59,6 +74,8 @@ const OVERRIDE_PAIR_PATTERNS: readonly RegExp[] = [
 
 const DECISION_CUE_RE =
   /(?:결정|확정|번복|변경|수정|정정|최종|전환|채택|decided|confirmed|changed|updated|revised|override|relocating)/i;
+const REVERT_CUE_RE =
+  /(?:취소|원복|복원|다시|되돌|revert|cancel|restore|back to)/i;
 const CONSTRAINT_CUE_RE =
   /(?:제약|금지|유지|필수|반드시|이내|고정|통일|원칙|allergy|important:|must|never|prefer)/i;
 const OPEN_ITEM_CUE_RE =
@@ -70,6 +87,16 @@ const FACT_CUE_RE =
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function tokenLeftBoundary(val: string): string {
+  return /^[가-힣]/.test(val)
+    ? "(?<![0-9A-Za-z_.,/가-힣-])"
+    : "(?<![0-9A-Za-z_.,/-])";
+}
+
+function buildTokenBoundaryRegex(val: string, flags = "g"): RegExp {
+  return new RegExp(`${tokenLeftBoundary(val)}${escapeRegExp(val)}(?![0-9A-Za-z_.,/-])`, flags);
 }
 
 function truncateText(text: string, maxChars: number): string {
@@ -86,16 +113,17 @@ function splitClauses(text: string): string[] {
 }
 
 function cleanOverrideClause(clause: string, oldVal: string, newVal: string): string {
+  const left = tokenLeftBoundary(oldVal);
   let cleaned = clause
     .replace(
-      new RegExp(`${escapeRegExp(oldVal)}\\s*(?:에서|대신|->|→)\\s*${escapeRegExp(newVal)}`, "g"),
+      new RegExp(`${left}${escapeRegExp(oldVal)}\\s*(?:에서|대신|->|→)\\s*${escapeRegExp(newVal)}`, "g"),
       newVal,
     )
-    .replace(new RegExp(`instead of\\s+${escapeRegExp(oldVal)}\\s*,?\\s*`, "gi"), "")
-    .replace(new RegExp(escapeRegExp(oldVal), "g"), "")
+    .replace(new RegExp(`instead of\\s+${escapeRegExp(oldVal)}(?![0-9A-Za-z_.,/-])\\s*,?\\s*`, "gi"), "")
+    .replace(buildTokenBoundaryRegex(oldVal, "g"), "")
     .replace(/\s{2,}/g, " ")
     .trim();
-  if (!cleaned.includes(newVal)) {
+  if (!buildTokenBoundaryRegex(newVal, "").test(cleaned)) {
     cleaned = `${cleaned} ${newVal}`.trim();
   }
   return cleaned;
@@ -103,11 +131,15 @@ function cleanOverrideClause(clause: string, oldVal: string, newVal: string): st
 
 function scrubSuperseded(text: string, superseded: ReadonlySet<string>): string {
   let result = text;
-  for (const oldVal of superseded) {
-    if (oldVal.length >= 2 && result.includes(oldVal)) {
+  const sorted = [...superseded].sort((a, b) => b.length - a.length);
+  for (const oldVal of sorted) {
+    if (oldVal.length < 2) continue;
+    const tokenRe = buildTokenBoundaryRegex(oldVal, "g");
+    if (tokenRe.test(result)) {
+      const left = tokenLeftBoundary(oldVal);
       result = result
-        .replace(new RegExp(`${escapeRegExp(oldVal)}\\s*(?:에서|대신|->|→)\\s*`, "g"), "")
-        .replace(new RegExp(escapeRegExp(oldVal), "g"), "")
+        .replace(new RegExp(`${left}${escapeRegExp(oldVal)}\\s*(?:에서|대신|->|→)\\s*`, "g"), "")
+        .replace(buildTokenBoundaryRegex(oldVal, "g"), "")
         .replace(/\s{2,}/g, " ")
         .trim();
     }
@@ -117,23 +149,45 @@ function scrubSuperseded(text: string, superseded: ReadonlySet<string>): string 
 
 function containsSuperseded(text: string, superseded: ReadonlySet<string>): boolean {
   for (const oldVal of superseded) {
-    if (oldVal.length >= 2 && text.includes(oldVal)) return true;
+    if (oldVal.length >= 2 && buildTokenBoundaryRegex(oldVal, "").test(text)) {
+      return true;
+    }
   }
   return false;
 }
 
-export function extractAnchoredHandoff(
+function collectDownstreamValues(start: string, replacedBy: ReadonlyMap<string, string>): string[] {
+  const out: string[] = [];
+  const visited = new Set<string>([start]);
+  let cur = replacedBy.get(start);
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
+    out.push(cur);
+    cur = replacedBy.get(cur);
+  }
+  return out;
+}
+
+interface DetailedExtraction {
+  readonly sections: AnchoredHandoffSections;
+  readonly overrideMap: Readonly<Record<string, string>>;
+}
+
+function extractAnchoredHandoffDetailed(
   messages: readonly Pick<ChatMessage, "role" | "content">[],
   priorSuperseded?: ReadonlySet<string>,
-): AnchoredHandoffSections {
+  priorOverrideMap?: Readonly<Record<string, string>>,
+): DetailedExtraction {
   const superseded = new Set<string>(priorSuperseded ?? []);
+  const replacedBy = new Map<string, string>(Object.entries(priorOverrideMap ?? {}));
   const overridePairs: Array<{ oldVal: string; newVal: string }> = [];
 
-  // Pass 1: 명시적 번복/교체 쌍 탐지 (latest-value-wins)
+  // Pass 1: 시간순 명시적 번복/교체 및 원복(re-assertion) 탐지 (latest-value-wins)
   for (const msg of messages) {
     if (msg.role === "assistant") continue;
     const clauses = splitClauses(msg.content);
     for (const clause of clauses) {
+      const supersededInClause = new Set<string>();
       for (const re of OVERRIDE_PAIR_PATTERNS) {
         re.lastIndex = 0;
         let match: RegExpExecArray | null;
@@ -143,14 +197,33 @@ export function extractAnchoredHandoff(
           if (oldVal && newVal && oldVal !== newVal && oldVal.length >= 2 && newVal.length >= 2) {
             superseded.add(oldVal);
             superseded.delete(newVal);
+            supersededInClause.add(oldVal);
+            replacedBy.set(oldVal, newVal);
             overridePairs.push({ oldVal, newVal });
+          }
+        }
+      }
+
+      // 원복(revert) 감지: 이전에 superseded된 값이 후속 결정/취소 발화에서 재확정되면
+      // 해당 값을 superseded에서 해제하고 중간 대체값을 superseded로 전환한다.
+      if (superseded.size > 0 && (DECISION_CUE_RE.test(clause) || REVERT_CUE_RE.test(clause))) {
+        for (const candidate of [...superseded]) {
+          if (supersededInClause.has(candidate)) continue;
+          if (candidate.length >= 2 && buildTokenBoundaryRegex(candidate, "").test(clause)) {
+            superseded.delete(candidate);
+            const downstream = collectDownstreamValues(candidate, replacedBy);
+            for (const intermediate of downstream) {
+              superseded.add(intermediate);
+              replacedBy.set(intermediate, candidate);
+            }
+            replacedBy.delete(candidate);
           }
         }
       }
     }
   }
 
-  // Pass 2: 구조화 섹션 추출 (superseded 구값 차단)
+  // Pass 2: 구조화 섹션 추출 (최종 superseded 구값 차단)
   const firstUser = messages.find((m) => m.role === "user");
   const goal = firstUser ? scrubSuperseded(truncateText(firstUser.content, 240), superseded) : "";
 
@@ -184,15 +257,20 @@ export function extractAnchoredHandoff(
     const clauses = splitClauses(msg.content);
     for (const rawClause of clauses) {
       let clause = rawClause;
-      let isOverrideClause = false;
+      let isActiveOverrideClause = false;
       for (const pair of overridePairs) {
-        if (clause.includes(pair.oldVal) && clause.includes(pair.newVal)) {
+        if (
+          superseded.has(pair.oldVal) &&
+          !superseded.has(pair.newVal) &&
+          buildTokenBoundaryRegex(pair.oldVal, "").test(clause) &&
+          buildTokenBoundaryRegex(pair.newVal, "").test(clause)
+        ) {
           clause = cleanOverrideClause(clause, pair.oldVal, pair.newVal);
-          isOverrideClause = true;
+          isActiveOverrideClause = true;
         }
       }
 
-      if (!isOverrideClause && containsSuperseded(clause, superseded)) {
+      if (!isActiveOverrideClause && containsSuperseded(clause, superseded)) {
         continue;
       }
       clause = scrubSuperseded(clause, superseded);
@@ -216,7 +294,7 @@ export function extractAnchoredHandoff(
         continue;
       }
 
-      if (DECISION_CUE_RE.test(clause) || isOverrideClause) {
+      if (DECISION_CUE_RE.test(clause) || REVERT_CUE_RE.test(clause) || isActiveOverrideClause) {
         if (!seenDecisions.has(compactClause)) {
           seenDecisions.add(compactClause);
           decisions.push(compactClause);
@@ -238,14 +316,24 @@ export function extractAnchoredHandoff(
   }
 
   return {
-    goal,
-    decisions,
-    constraints,
-    filesModified: [...files],
-    numbersAndDates,
-    openItems,
-    supersededValues: [...superseded],
+    sections: {
+      goal,
+      decisions,
+      constraints,
+      filesModified: [...files],
+      numbersAndDates,
+      openItems,
+      supersededValues: [...superseded],
+    },
+    overrideMap: Object.fromEntries(replacedBy.entries()),
   };
+}
+
+export function extractAnchoredHandoff(
+  messages: readonly Pick<ChatMessage, "role" | "content">[],
+  priorSuperseded?: ReadonlySet<string>,
+): AnchoredHandoffSections {
+  return extractAnchoredHandoffDetailed(messages, priorSuperseded).sections;
 }
 
 function mergeList(
@@ -342,93 +430,240 @@ function fitToTokenBudget(recap: string, targetTokens: number): string {
   return `${recap.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
-/**
- * 브라우저 워커 호환 결정론적 앵커 압축 어댑터 생성.
- * 외부 LLM 호출 0건, Node 내장 모듈 0건, latest-value-wins + superseded 구값 차단.
- */
-export function makeAnchoredBrowserCompaction(opts?: AnchoredBrowserCompactionOptions): CompactionPort {
-  const headerLabel = opts?.headerLabel ?? DEFAULT_HEADER_LABEL;
-  let cachedState: AnchoredCompactionState | undefined;
+function messageSignature(msg: Pick<ChatMessage, "role" | "content">): string {
+  return `${msg.role}\0${msg.content.length}\0${msg.content.slice(0, 160)}`;
+}
 
-  async function resolvePrevState(): Promise<AnchoredCompactionState | undefined> {
-    if (cachedState) return cachedState;
-    if (!opts?.loadState) return undefined;
-    try {
-      const loaded = await opts.loadState();
-      if (loaded && loaded.version === 1 && loaded.sections) {
-        cachedState = loaded;
-        return loaded;
-      }
-    } catch {
-      // best-effort: loadState 실패 시 빈 상태에서 시작
-    }
+function isPromiseLike<T>(value: unknown): value is PromiseLike<T> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
+async function awaitBounded<T>(
+  fn: () => T | Promise<T>,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): Promise<T | undefined> {
+  let raw: T | Promise<T>;
+  try {
+    raw = fn();
+  } catch {
+    return undefined;
+  }
+  if (!isPromiseLike<T>(raw)) {
+    return raw;
+  }
+  const safePromise = Promise.resolve(raw).catch(() => undefined);
+  if (signal?.aborted) {
     return undefined;
   }
 
-  async function persistStateBestEffort(state: AnchoredCompactionState): Promise<void> {
-    cachedState = state;
-    if (!opts?.saveState) return;
-    try {
-      await opts.saveState(state);
-    } catch {
-      // best-effort: saveState 오류는 압축 결과를 깨지 않는다
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const raceList: Array<Promise<T | undefined>> = [safePromise];
+
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    raceList.push(
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), timeoutMs);
+      }),
+    );
+  }
+  if (signal) {
+    raceList.push(
+      new Promise<undefined>((resolve) => {
+        onAbort = () => resolve(undefined);
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    );
+  }
+
+  try {
+    return await Promise.race(raceList);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/**
+ * 브라우저 워커 호환 결정론적 앵커 압축 어댑터 생성.
+ * 외부 LLM 호출 0건, Node 내장 모듈 0건, latest-value-wins + superseded 구값 차단 + 세션 격리.
+ */
+export function makeAnchoredBrowserCompaction(opts?: AnchoredBrowserCompactionOptions): CompactionPort {
+  const headerLabel = opts?.headerLabel ?? DEFAULT_HEADER_LABEL;
+  const saveTimeoutMs = opts?.saveStateTimeoutMs ?? DEFAULT_SAVE_STATE_TIMEOUT_MS;
+  const loadTimeoutMs = opts?.loadStateTimeoutMs ?? DEFAULT_LOAD_STATE_TIMEOUT_MS;
+
+  const stateBySession = new Map<string, AnchoredCompactionState>();
+  let externalLoaded = false;
+  let opChain: Promise<void> = Promise.resolve();
+
+  function serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const next = opChain.then(fn, fn);
+    opChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  async function resolvePrevState(
+    sessionKey: string,
+    explicitSessionId: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<{ state: AnchoredCompactionState | undefined; fromExternal: boolean }> {
+    const cached = stateBySession.get(sessionKey);
+    if (cached) {
+      return { state: cached, fromExternal: false };
     }
+    if (externalLoaded || !opts?.loadState) {
+      return { state: undefined, fromExternal: false };
+    }
+    externalLoaded = true;
+    const loaded = await awaitBounded(() => opts.loadState!(), signal, loadTimeoutMs);
+    if (loaded && loaded.version === 1 && loaded.sections) {
+      if (explicitSessionId && loaded.sessionId && loaded.sessionId !== explicitSessionId) {
+        return { state: undefined, fromExternal: false };
+      }
+      stateBySession.set(sessionKey, loaded);
+      return { state: loaded, fromExternal: true };
+    }
+    return { state: undefined, fromExternal: false };
+  }
+
+  async function persistStateBestEffort(
+    sessionKey: string,
+    state: AnchoredCompactionState,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    stateBySession.set(sessionKey, state);
+    if (!opts?.saveState) return;
+    await awaitBounded(() => opts.saveState!(state), signal, saveTimeoutMs);
   }
 
   return {
-    async compact(req: CompactionRequest): Promise<CompactionResult> {
-      if (req.signal?.aborted) {
-        return { recap: "", droppedCount: 0 };
-      }
-      const keepTail = Math.max(0, Math.floor(req.keepTail));
-      const headEnd = req.messages.length - keepTail;
-      if (headEnd <= 0) {
-        return { recap: "", droppedCount: 0 };
-      }
+    compact(req: CompactionRequest): Promise<CompactionResult> {
+      return serialize(async () => {
+        if (req.signal?.aborted) {
+          return { recap: "", droppedCount: 0 };
+        }
+        const keepTail = Math.max(0, Math.floor(req.keepTail));
+        const headEnd = req.messages.length - keepTail;
+        if (headEnd <= 0) {
+          return { recap: "", droppedCount: 0 };
+        }
 
-      const head = req.messages.slice(0, headEnd);
-      const prevState = await resolvePrevState();
-      const priorSuperseded = prevState ? new Set(prevState.sections.supersededValues) : undefined;
-      const extracted = extractAnchoredHandoff(head, priorSuperseded);
-      const merged = mergeSections(prevState?.sections, extracted);
+        const head = req.messages.slice(0, headEnd);
+        const tail = req.messages.slice(headEnd);
+        const sessionKey = req.sessionId ?? DEFAULT_SESSION_KEY;
 
-      const totalCompacted = (prevState?.compactedCount ?? 0) + head.length;
-      const rawRecap = formatAnchoredHandoff(merged, totalCompacted, keepTail, headerLabel);
-      const recap = fitToTokenBudget(rawRecap, req.targetTokens);
+        const { state: prevState, fromExternal } = await resolvePrevState(
+          sessionKey,
+          req.sessionId,
+          req.signal,
+        );
+        if (req.signal?.aborted) {
+          return { recap: "", droppedCount: 0 };
+        }
 
-      const nextState: AnchoredCompactionState = {
-        version: 1,
-        sections: merged,
-        lastRecap: recap,
-        ...(prevState?.lastHandoff ? { lastHandoff: prevState.lastHandoff } : {}),
-        compactedCount: totalCompacted,
-        updatedAt: Date.now(),
-      };
-      await persistStateBestEffort(nextState);
+        const headOriginSig = messageSignature(head[0]!);
+        const lastHeadEndSig = messageSignature(head[head.length - 1]!);
+        const tailSigs = tail.map(messageSignature);
 
-      return { recap, droppedCount: head.length };
+        const isPrefixResendOrGrowth =
+          prevState !== undefined && prevState.headOriginSig === headOriginSig;
+        const prevTailSet = prevState?.tailSigs ? new Set(prevState.tailSigs) : undefined;
+        const isRollingContinuation =
+          prevState !== undefined &&
+          !isPrefixResendOrGrowth &&
+          (fromExternal || (prevTailSet !== undefined && head.some((m) => prevTailSet.has(messageSignature(m)))));
+
+        let baseSections: AnchoredHandoffSections | undefined;
+        let baseCompactedCount = 0;
+        let priorSuperseded: ReadonlySet<string> | undefined;
+        let priorOverrideMap: Readonly<Record<string, string>> | undefined;
+
+        if (isPrefixResendOrGrowth) {
+          // 동일 대화의 전체 이력 재전송 또는 턴 증가: head가 원점부터 포함하므로 중복 카운트 방지
+          baseSections = prevState.baseSections;
+          baseCompactedCount = prevState.baseCompactedCount ?? 0;
+          priorSuperseded = baseSections ? new Set(baseSections.supersededValues) : undefined;
+          priorOverrideMap = baseSections ? prevState.overrideMap : undefined;
+        } else if (isRollingContinuation) {
+          // 이전 head가 드롭되고 직전 tail 또는 영속 상태에서 이어지는 연속 압축
+          baseSections = prevState.sections;
+          baseCompactedCount = prevState.compactedCount;
+          priorSuperseded = new Set(prevState.sections.supersededValues);
+          priorOverrideMap = prevState.overrideMap;
+        }
+        // 그 외(무관한 새 대화): prevState 무시하고 깨끗이 초기화하여 교차 대화 누출 차단
+
+        const extracted = extractAnchoredHandoffDetailed(head, priorSuperseded, priorOverrideMap);
+        const merged = mergeSections(baseSections, extracted.sections);
+
+        const totalCompacted = baseCompactedCount + head.length;
+        const rawRecap = formatAnchoredHandoff(merged, totalCompacted, keepTail, headerLabel);
+        const recap = fitToTokenBudget(rawRecap, req.targetTokens);
+
+        const nextState: AnchoredCompactionState = {
+          version: 1,
+          ...(req.sessionId ? { sessionId: req.sessionId } : {}),
+          sections: merged,
+          ...(baseSections ? { baseSections } : {}),
+          lastRecap: recap,
+          ...(prevState?.lastHandoff && (isPrefixResendOrGrowth || isRollingContinuation)
+            ? { lastHandoff: prevState.lastHandoff }
+            : {}),
+          compactedCount: totalCompacted,
+          baseCompactedCount,
+          headOriginSig,
+          lastHeadLength: head.length,
+          lastHeadEndSig,
+          tailSigs,
+          overrideMap: extracted.overrideMap,
+          updatedAt: Date.now(),
+        };
+        await persistStateBestEffort(sessionKey, nextState, req.signal);
+
+        return { recap, droppedCount: head.length };
+      });
     },
 
-    async attachHandoff(blob: HandoffBlob): Promise<void> {
-      const prevState = await resolvePrevState();
-      const baseSections: AnchoredHandoffSections = prevState?.sections ?? {
-        goal: "",
-        decisions: [],
-        constraints: [],
-        filesModified: [],
-        numbersAndDates: [],
-        openItems: [],
-        supersededValues: [],
-      };
-      const nextState: AnchoredCompactionState = {
-        version: 1,
-        sections: baseSections,
-        lastRecap: prevState?.lastRecap ?? blob.recap,
-        lastHandoff: blob,
-        compactedCount: prevState?.compactedCount ?? 0,
-        updatedAt: Date.now(),
-      };
-      await persistStateBestEffort(nextState);
+    attachHandoff(blob: HandoffBlob): Promise<void> {
+      return serialize(async () => {
+        const sessionKey = blob.sessionId || DEFAULT_SESSION_KEY;
+        const { state: prevState } = await resolvePrevState(sessionKey, blob.sessionId);
+        const baseSections: AnchoredHandoffSections = prevState?.sections ?? {
+          goal: "",
+          decisions: [],
+          constraints: [],
+          filesModified: [],
+          numbersAndDates: [],
+          openItems: [],
+          supersededValues: [],
+        };
+        const nextState: AnchoredCompactionState = {
+          version: 1,
+          sessionId: blob.sessionId,
+          sections: baseSections,
+          ...(prevState?.baseSections ? { baseSections: prevState.baseSections } : {}),
+          lastRecap: prevState?.lastRecap ?? blob.recap,
+          lastHandoff: blob,
+          compactedCount: prevState?.compactedCount ?? 0,
+          ...(prevState?.baseCompactedCount !== undefined ? { baseCompactedCount: prevState.baseCompactedCount } : {}),
+          ...(prevState?.headOriginSig ? { headOriginSig: prevState.headOriginSig } : {}),
+          ...(prevState?.lastHeadLength !== undefined ? { lastHeadLength: prevState.lastHeadLength } : {}),
+          ...(prevState?.lastHeadEndSig ? { lastHeadEndSig: prevState.lastHeadEndSig } : {}),
+          ...(prevState?.tailSigs ? { tailSigs: prevState.tailSigs } : {}),
+          ...(prevState?.overrideMap ? { overrideMap: prevState.overrideMap } : {}),
+          updatedAt: Date.now(),
+        };
+        await persistStateBestEffort(sessionKey, nextState);
+      });
     },
   };
 }

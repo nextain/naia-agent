@@ -11,6 +11,7 @@ export interface CompactionRequest {
   readonly messages: readonly ChatMessage[];
   readonly keepTail: number;
   readonly targetTokens: number;
+  readonly sessionId?: string;
   readonly signal?: AbortSignal;
   readonly authorizeAndDisclose?: SubLlmCallOptions["authorizeAndDisclose"];
   readonly onRoleError?: (error: unknown) => void;
