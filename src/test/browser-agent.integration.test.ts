@@ -7,6 +7,8 @@ import {
   makeBrowserReadTools,
   BROWSER_READ_TOOL_NAMES,
   makeWebLLMProvider,
+  makeBudgetedConversation,
+  type ConversationPort,
   type WorkspaceDirent,
   type PersonaFsRead,
   type WorkspaceFsRead,
@@ -993,6 +995,61 @@ describe("browser-agent 워크스페이스 포트 (FE-16)", () => {
       .map((m) => String(m?.text ?? ""))
       .join("");
     expect(outTexts).toContain("답");
+
+    agent.stop();
+  });
+
+  it("startBrowserAgent는 conversation 주입을 wireAgentUC1에 전달하고 makeBudgetedConversation을 re-export한다", async () => {
+    expect(typeof makeBudgetedConversation).toBe("function");
+
+    const receivedByProvider: ChatMessage[][] = [];
+    const fakeProvider: ProviderPort = {
+      async *chat(_config: ProviderConfig, messages: ChatMessage[], _opts?: ProviderChatOpts): AsyncIterable<ProviderChunk> {
+        receivedByProvider.push(messages);
+        yield { kind: "text", text: "ok" };
+      },
+    };
+
+    const inner = makeBudgetedConversation({ maxTokens: 50 });
+    let assembleCalls = 0;
+    const customConversation: ConversationPort = {
+      assemble(input) {
+        assembleCalls++;
+        return inner.assemble(input);
+      },
+    };
+
+    const agent = startBrowserAgent({
+      port: port1,
+      provider: fakeProvider,
+      conversation: customConversation,
+      diag: { log: () => {}, debug: () => {} },
+    });
+
+    const bigOld = "x".repeat(400);
+    port2.postMessage(
+      JSON.stringify({
+        type: "chat_request",
+        requestId: "conv-inject-req",
+        provider: { provider: "fake", model: "test" },
+        messages: [
+          { role: "user", content: bigOld },
+          { role: "assistant", content: bigOld },
+          { role: "user", content: "최신 질문" },
+        ],
+      }),
+    );
+
+    await waitFor(
+      () => lines.some((l) => parseLine(l)?.requestId === "conv-inject-req" && parseLine(l)?.type === "finish"),
+      3000,
+      "conv-inject-req finish",
+    );
+
+    expect(assembleCalls).toBeGreaterThanOrEqual(1);
+    expect(receivedByProvider).toHaveLength(1);
+    expect(receivedByProvider[0]!.length).toBeLessThan(3);
+    expect(receivedByProvider[0]!.at(-1)?.content).toBe("최신 질문");
 
     agent.stop();
   });
