@@ -6,7 +6,7 @@ import { ChatTurnHandler, type HandlerDeps } from "../main/app/chat-turn-handler
 import { makeInMemoryCredentials } from "../main/composition/index.js";
 import { makeInMemoryApproval } from "../main/adapters/approval.js";
 import type { ProviderPort, ProviderChatOpts } from "../main/ports/uc1.js";
-import type { CompactionPort, HandoffBlob } from "../main/ports/compaction.js";
+import type { CompactionPort, CompactionRequest, HandoffBlob } from "../main/ports/compaction.js";
 import type { ChatRequest, AgentEmit, ProviderConfig, ChatMessage, ProviderChunk } from "../main/domain/chat.js";
 
 /** systemPrompt + 도달 messages 캡처 provider — recap 주입·tail 절단 검증용. */
@@ -26,10 +26,11 @@ function capturingProvider() {
 }
 
 function fakeCompaction(o: { recap?: string; droppedCount?: number; throwCompact?: boolean } = {}) {
-  const calls = { compact: 0, attach: [] as HandoffBlob[] };
+  const calls = { compact: 0, compactReqs: [] as CompactionRequest[], attach: [] as HandoffBlob[] };
   const port: CompactionPort = {
     async compact(req) {
       calls.compact++;
+      calls.compactReqs.push(req);
       if (o.throwCompact) throw new Error("compact down");
       return { recap: o.recap ?? "SUMMARY_ZZZ", droppedCount: o.droppedCount ?? (req.messages.length - req.keepTail) };
     },
@@ -144,5 +145,20 @@ describe("UC-compaction (SPEC-008) — compaction host-loop", () => {
     expect(emits.map((e) => e.kind)).toEqual(["text", "usage", "finish"]);
     expect(seenMsgs[0]!.length).toBe(6);
     expect(seen[0]).toBeUndefined();
+  });
+
+  it("sessionId 전달 계약: ChatRequest.sessionId가 있으면 CompactionRequest.sessionId로 전달되고, 없으면 생략된다", async () => {
+    const { provider } = capturingProvider();
+    const { port, calls } = fakeCompaction();
+    const { deps } = harness({ provider, compaction: port, compactThresholdTokens: 5, compactKeepTail: 2 });
+    const handler = new ChatTurnHandler(deps);
+
+    await handler.onChatRequest(req({ requestId: "r-sess-1", sessionId: "sess-isolated-1" }));
+    await handler.onChatRequest(req({ requestId: "r-sess-2" }));
+
+    expect(calls.compactReqs).toHaveLength(2);
+    expect(calls.compactReqs[0]!.sessionId).toBe("sess-isolated-1");
+    expect("sessionId" in calls.compactReqs[1]!).toBe(false);
+    expect(calls.compactReqs[1]!.sessionId).toBeUndefined();
   });
 });

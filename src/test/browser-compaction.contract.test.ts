@@ -466,6 +466,54 @@ describe("makeAnchoredBrowserCompaction — 단위 계약", () => {
     expect(rA2.recap).not.toContain("12,500,000원");
     expect(rA2.recap).not.toContain("제주");
   });
+
+  it("이미 중단된 signal이면 loadState/saveState 호출 없이 droppedCount=0을 즉시 반환하고, loadState hang 시 timeout 내 완료한다", async () => {
+    let loadCalls = 0;
+    let saveCalls = 0;
+    const cAborted = makeAnchoredBrowserCompaction({
+      loadState: () => {
+        loadCalls++;
+        return undefined;
+      },
+      saveState: () => {
+        saveCalls++;
+      },
+    });
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const abortedRes = await cAborted.compact({
+      messages: [
+        { role: "user", content: "예산 14,800,000원 확정" },
+        { role: "user", content: "tail" },
+      ],
+      keepTail: 1,
+      targetTokens: 800,
+      signal: preAborted.signal,
+    });
+    expect(abortedRes).toEqual({ recap: "", droppedCount: 0 });
+    expect(loadCalls).toBe(0);
+    expect(saveCalls).toBe(0);
+
+    const cHangLoad = makeAnchoredBrowserCompaction({
+      loadStateTimeoutMs: 40,
+      loadState: () => new Promise<AnchoredCompactionState | undefined>(() => {
+        // intentionally never settles
+      }),
+    });
+    const t0 = performance.now();
+    const res = await cHangLoad.compact({
+      messages: [
+        { role: "user", content: "예산 14,800,000원 확정" },
+        { role: "user", content: "tail" },
+      ],
+      keepTail: 1,
+      targetTokens: 800,
+    });
+    const elapsed = performance.now() - t0;
+    expect(elapsed).toBeLessThan(300);
+    expect(res.droppedCount).toBe(1);
+    expect(res.recap).toContain("14,800,000원");
+  });
 });
 
 describe("startBrowserAgent — CompactionPort 패스스루 통합 계약", () => {

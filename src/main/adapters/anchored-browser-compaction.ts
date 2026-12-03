@@ -95,8 +95,10 @@ function tokenLeftBoundary(val: string): string {
     : "(?<![0-9A-Za-z_.,/-])";
 }
 
+const TOKEN_RIGHT_BOUNDARY = "(?![0-9A-Za-z_/-]|[.,][0-9A-Za-z])";
+
 function buildTokenBoundaryRegex(val: string, flags = "g"): RegExp {
-  return new RegExp(`${tokenLeftBoundary(val)}${escapeRegExp(val)}(?![0-9A-Za-z_.,/-])`, flags);
+  return new RegExp(`${tokenLeftBoundary(val)}${escapeRegExp(val)}${TOKEN_RIGHT_BOUNDARY}`, flags);
 }
 
 function truncateText(text: string, maxChars: number): string {
@@ -119,7 +121,7 @@ function cleanOverrideClause(clause: string, oldVal: string, newVal: string): st
       new RegExp(`${left}${escapeRegExp(oldVal)}\\s*(?:에서|대신|->|→)\\s*${escapeRegExp(newVal)}`, "g"),
       newVal,
     )
-    .replace(new RegExp(`instead of\\s+${escapeRegExp(oldVal)}(?![0-9A-Za-z_.,/-])\\s*,?\\s*`, "gi"), "")
+    .replace(new RegExp(`instead of\\s+${escapeRegExp(oldVal)}${TOKEN_RIGHT_BOUNDARY}\\s*,?\\s*`, "gi"), "")
     .replace(buildTokenBoundaryRegex(oldVal, "g"), "")
     .replace(/\s{2,}/g, " ")
     .trim();
@@ -499,6 +501,7 @@ export function makeAnchoredBrowserCompaction(opts?: AnchoredBrowserCompactionOp
   const loadTimeoutMs = opts?.loadStateTimeoutMs ?? DEFAULT_LOAD_STATE_TIMEOUT_MS;
 
   const stateBySession = new Map<string, AnchoredCompactionState>();
+  const pendingExternalSessions = new Set<string>();
   let externalLoaded = false;
   let opChain: Promise<void> = Promise.resolve();
 
@@ -518,7 +521,8 @@ export function makeAnchoredBrowserCompaction(opts?: AnchoredBrowserCompactionOp
   ): Promise<{ state: AnchoredCompactionState | undefined; fromExternal: boolean }> {
     const cached = stateBySession.get(sessionKey);
     if (cached) {
-      return { state: cached, fromExternal: false };
+      const fromExternal = pendingExternalSessions.delete(sessionKey);
+      return { state: cached, fromExternal };
     }
     if (externalLoaded || !opts?.loadState) {
       return { state: undefined, fromExternal: false };
@@ -527,6 +531,10 @@ export function makeAnchoredBrowserCompaction(opts?: AnchoredBrowserCompactionOp
     const loaded = await awaitBounded(() => opts.loadState!(), signal, loadTimeoutMs);
     if (loaded && loaded.version === 1 && loaded.sections) {
       if (explicitSessionId && loaded.sessionId && loaded.sessionId !== explicitSessionId) {
+        if (!stateBySession.has(loaded.sessionId)) {
+          stateBySession.set(loaded.sessionId, loaded);
+          pendingExternalSessions.add(loaded.sessionId);
+        }
         return { state: undefined, fromExternal: false };
       }
       stateBySession.set(sessionKey, loaded);
@@ -540,6 +548,7 @@ export function makeAnchoredBrowserCompaction(opts?: AnchoredBrowserCompactionOp
     state: AnchoredCompactionState,
     signal?: AbortSignal,
   ): Promise<void> {
+    pendingExternalSessions.delete(sessionKey);
     stateBySession.set(sessionKey, state);
     if (!opts?.saveState) return;
     await awaitBounded(() => opts.saveState!(state), signal, saveTimeoutMs);
