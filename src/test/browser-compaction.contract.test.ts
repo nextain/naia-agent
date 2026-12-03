@@ -409,6 +409,63 @@ describe("makeAnchoredBrowserCompaction — 단위 계약", () => {
     expect(resB.recap).toContain("외부 클라우드 전송 금지");
     expect(resB.recap).toContain("14,800,000원");
   });
+
+  it("loadState가 타 세션(sess-A) 상태를 반환할 때 sess-B로 누출하지 않으면서 이후 sess-A 호출에서는 복원한다", async () => {
+    let persistedJson: string | undefined;
+    const saveState = (state: AnchoredCompactionState): void => {
+      persistedJson = JSON.stringify(state);
+    };
+    const loadState = (): AnchoredCompactionState | undefined =>
+      persistedJson ? (JSON.parse(persistedJson) as AnchoredCompactionState) : undefined;
+
+    // 1) sess-A 상태 영속
+    const c1 = makeAnchoredBrowserCompaction({ loadState, saveState });
+    const rA1 = await c1.compact({
+      sessionId: "sess-A",
+      messages: [
+        { role: "user", content: "제안서(work/secret-a.md) 총예산은 12,500,000원, 제약조건: 외부 클라우드 전송 금지." },
+        { role: "assistant", content: "확인했습니다." },
+        { role: "user", content: "tail-a1" },
+      ],
+      keepTail: 1,
+      targetTokens: 800,
+    });
+    expect(rA1.recap).toContain("work/secret-a.md");
+    expect(persistedJson).toBeDefined();
+
+    // 2) 워커 재시작 후 새 인스턴스에서 sess-B가 먼저 호출되고, 이어서 sess-A가 호출됨
+    const c2 = makeAnchoredBrowserCompaction({ loadState });
+    const rB = await c2.compact({
+      sessionId: "sess-B",
+      messages: [
+        { role: "user", content: "목표: 제주 여행 계획" },
+        { role: "user", content: "장소는 제주 확정" },
+        { role: "user", content: "tail-b" },
+      ],
+      keepTail: 1,
+      targetTokens: 800,
+    });
+    expect(rB.recap).toContain("제주");
+    expect(rB.recap).not.toContain("secret-a.md");
+    expect(rB.recap).not.toContain("12,500,000원");
+
+    // 3) 이후 sess-A가 연속 압축(이전 메시지 없이 신규 번복 메시지만 전달)을 호출해도 영속 상태가 복원되어야 함
+    const rA2 = await c2.compact({
+      sessionId: "sess-A",
+      messages: [
+        { role: "user", content: "예산 수정: 총예산은 12,500,000원에서 14,800,000원으로 증액 확정한다." },
+        { role: "assistant", content: "반영했습니다." },
+        { role: "user", content: "tail-a2" },
+      ],
+      keepTail: 1,
+      targetTokens: 800,
+    });
+    expect(rA2.recap).toContain("work/secret-a.md");
+    expect(rA2.recap).toContain("외부 클라우드 전송 금지");
+    expect(rA2.recap).toContain("14,800,000원");
+    expect(rA2.recap).not.toContain("12,500,000원");
+    expect(rA2.recap).not.toContain("제주");
+  });
 });
 
 describe("startBrowserAgent — CompactionPort 패스스루 통합 계약", () => {
