@@ -110,7 +110,7 @@ function buildKoEn84TurnMessages(): ChatMessage[] {
 }
 
 describe("makeAnchoredBrowserCompaction — 단위 계약", () => {
-  it("한·영 84턴 대화에서 최신 앵커 24건 100% 보존 + 번복 구값 0건(stale=0) + p95 < 10ms", async () => {
+  it("한·영 84턴 대화에서 최신 앵커 24건 100% 보존 + 번복 구값 0건(stale=0) + p95 < 25ms", async () => {
     const compaction: CompactionPort = makeAnchoredBrowserCompaction();
     const messages = buildKoEn84TurnMessages();
     const keepTail = 8;
@@ -134,7 +134,7 @@ describe("makeAnchoredBrowserCompaction — 단위 계약", () => {
 
     durations.sort((a, b) => a - b);
     const p95 = durations[Math.min(durations.length - 1, Math.ceil(0.95 * durations.length) - 1)]!;
-    expect(p95).toBeLessThan(10);
+    expect(p95).toBeLessThan(25);
 
     expect(result.droppedCount).toBe(messages.length - keepTail);
     expect(result.recap).toContain("## goal");

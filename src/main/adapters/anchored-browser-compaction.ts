@@ -444,40 +444,51 @@ function isPromiseLike<T>(value: unknown): value is PromiseLike<T> {
   );
 }
 
-async function awaitBounded<T>(
+interface BoundedResult<T> {
+  readonly settled: boolean;
+  readonly value: T | undefined;
+}
+
+async function awaitBoundedResult<T>(
   fn: () => T | Promise<T>,
   signal: AbortSignal | undefined,
   timeoutMs: number,
-): Promise<T | undefined> {
+): Promise<BoundedResult<T>> {
+  if (signal?.aborted) {
+    return { settled: false, value: undefined };
+  }
   let raw: T | Promise<T>;
   try {
     raw = fn();
   } catch {
-    return undefined;
+    return { settled: true, value: undefined };
   }
   if (!isPromiseLike<T>(raw)) {
-    return raw;
+    return { settled: true, value: raw };
   }
-  const safePromise = Promise.resolve(raw).catch(() => undefined);
+  const safePromise: Promise<BoundedResult<T>> = Promise.resolve(raw).then(
+    (value) => ({ settled: true, value }),
+    () => ({ settled: true, value: undefined }),
+  );
   if (signal?.aborted) {
-    return undefined;
+    return { settled: false, value: undefined };
   }
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
-  const raceList: Array<Promise<T | undefined>> = [safePromise];
+  const raceList: Array<Promise<BoundedResult<T>>> = [safePromise];
 
   if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
     raceList.push(
-      new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => resolve(undefined), timeoutMs);
+      new Promise<BoundedResult<T>>((resolve) => {
+        timer = setTimeout(() => resolve({ settled: false, value: undefined }), timeoutMs);
       }),
     );
   }
   if (signal) {
     raceList.push(
-      new Promise<undefined>((resolve) => {
-        onAbort = () => resolve(undefined);
+      new Promise<BoundedResult<T>>((resolve) => {
+        onAbort = () => resolve({ settled: false, value: undefined });
         signal.addEventListener("abort", onAbort, { once: true });
       }),
     );
@@ -489,6 +500,25 @@ async function awaitBounded<T>(
     if (timer !== undefined) clearTimeout(timer);
     if (signal && onAbort) signal.removeEventListener("abort", onAbort);
   }
+}
+
+function isContiguousTailPrefix(
+  messages: readonly Pick<ChatMessage, "role" | "content">[],
+  headLength: number,
+  prevTailSigs: readonly string[] | undefined,
+): boolean {
+  if (!prevTailSigs || prevTailSigs.length === 0 || headLength <= 0) {
+    return false;
+  }
+  if (messages.length < prevTailSigs.length) {
+    return false;
+  }
+  for (let i = 0; i < prevTailSigs.length; i++) {
+    if (messageSignature(messages[i]!) !== prevTailSigs[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -527,8 +557,14 @@ export function makeAnchoredBrowserCompaction(opts?: AnchoredBrowserCompactionOp
     if (externalLoaded || !opts?.loadState) {
       return { state: undefined, fromExternal: false };
     }
-    externalLoaded = true;
-    const loaded = await awaitBounded(() => opts.loadState!(), signal, loadTimeoutMs);
+    const { settled, value: loaded } = await awaitBoundedResult(
+      () => opts.loadState!(),
+      signal,
+      loadTimeoutMs,
+    );
+    if (settled) {
+      externalLoaded = true;
+    }
     if (loaded && loaded.version === 1 && loaded.sections) {
       if (explicitSessionId && loaded.sessionId && loaded.sessionId !== explicitSessionId) {
         if (!stateBySession.has(loaded.sessionId)) {
@@ -551,7 +587,7 @@ export function makeAnchoredBrowserCompaction(opts?: AnchoredBrowserCompactionOp
     pendingExternalSessions.delete(sessionKey);
     stateBySession.set(sessionKey, state);
     if (!opts?.saveState) return;
-    await awaitBounded(() => opts.saveState!(state), signal, saveTimeoutMs);
+    await awaitBoundedResult(() => opts.saveState!(state), signal, saveTimeoutMs);
   }
 
   return {
@@ -585,11 +621,10 @@ export function makeAnchoredBrowserCompaction(opts?: AnchoredBrowserCompactionOp
 
         const isPrefixResendOrGrowth =
           prevState !== undefined && prevState.headOriginSig === headOriginSig;
-        const prevTailSet = prevState?.tailSigs ? new Set(prevState.tailSigs) : undefined;
         const isRollingContinuation =
           prevState !== undefined &&
           !isPrefixResendOrGrowth &&
-          (fromExternal || (prevTailSet !== undefined && head.some((m) => prevTailSet.has(messageSignature(m)))));
+          (fromExternal || isContiguousTailPrefix(req.messages, head.length, prevState.tailSigs));
 
         let baseSections: AnchoredHandoffSections | undefined;
         let baseCompactedCount = 0;
