@@ -259,6 +259,156 @@ describe("makeAnchoredBrowserCompaction — 단위 계약", () => {
     });
     expect(res).toEqual({ recap: "", droppedCount: 0 });
   });
+
+  it("Finding #1: 동일 어댑터 인스턴스에서 무관한 두 대화(A→B) 압축 시 교차 누출 0건", async () => {
+    const compaction = makeAnchoredBrowserCompaction();
+
+    const convA: ChatMessage[] = [
+      { role: "user", content: "목표: 고객사 A 제안서 작성. 제약: 반드시 work/secretA.md 에 저장. 예산 12,500,000원 확정." },
+      { role: "assistant", content: "알겠습니다." },
+      { role: "user", content: "A tail" },
+    ];
+    const rA = await compaction.compact({ messages: convA, keepTail: 1, targetTokens: 800 });
+    expect(rA.recap).toContain("work/secretA.md");
+    expect(rA.recap).toContain("12,500,000원");
+
+    const convB: ChatMessage[] = [
+      { role: "user", content: "목표: 개인 여행 일정 작성" },
+      { role: "user", content: "장소는 제주 확정" },
+      { role: "user", content: "B tail" },
+    ];
+    const rB = await compaction.compact({ messages: convB, keepTail: 1, targetTokens: 800 });
+    expect(rB.droppedCount).toBe(2);
+    expect(rB.recap).toContain("개인 여행 일정 작성");
+    expect(rB.recap).toContain("제주");
+    expect(rB.recap).not.toContain("secretA");
+    expect(rB.recap).not.toContain("고객사 A");
+    expect(rB.recap).not.toContain("12,500,000원");
+    expect(rB.recap).toContain("2 earlier messages compacted");
+  });
+
+  it("Finding #2: 짧은·숫자 구값(3명→5명, 10→20)이 13명·23명·2026-10-13·100,000원을 훼손하지 않는다", async () => {
+    const c1 = makeAnchoredBrowserCompaction();
+    const r1 = await c1.compact({
+      messages: [
+        { role: "user", content: "정원을 3명에서 5명으로 변경 확정" },
+        { role: "user", content: "강사 13명 확정, 참석 23명 확정" },
+        { role: "user", content: "tail" },
+      ],
+      keepTail: 1,
+      targetTokens: 800,
+    });
+    expect(r1.recap).toContain("5명");
+    expect(r1.recap).toContain("13명");
+    expect(r1.recap).toContain("23명");
+    expect(r1.recap).not.toMatch(/(?<![\d])3명/);
+
+    const c2 = makeAnchoredBrowserCompaction();
+    const r2 = await c2.compact({
+      messages: [
+        { role: "user", content: "정원 10 -> 20 변경 확정" },
+        { role: "user", content: "마감일은 2026-10-13 확정, 예산 100,000원 확정" },
+        { role: "user", content: "tail" },
+      ],
+      keepTail: 1,
+      targetTokens: 800,
+    });
+    expect(r2.recap).toContain("20");
+    expect(r2.recap).toContain("2026-10-13");
+    expect(r2.recap).toContain("100,000원");
+    expect(r2.recap).not.toContain("2026--13");
+  });
+
+  it("Finding #3: 번복 후 원복(12,500,000원 → 14,800,000원 → 12,500,000원) 시 최종 원복값이 보존되고 중간값이 차단된다", async () => {
+    const compaction = makeAnchoredBrowserCompaction();
+    const res = await compaction.compact({
+      messages: [
+        { role: "user", content: "예산 12,500,000원에서 14,800,000원으로 변경 확정" },
+        { role: "assistant", content: "반영했습니다." },
+        { role: "user", content: "취소, 최종 예산은 다시 12,500,000원으로 확정" },
+        { role: "user", content: "tail" },
+      ],
+      keepTail: 1,
+      targetTokens: 800,
+    });
+    expect(res.recap).toContain("12,500,000원");
+    expect(res.recap).not.toContain("14,800,000원");
+  });
+
+  it("Finding #4: 동일한 head를 5회 재전송 압축해도 compactedCount가 과다 누적되지 않는다", async () => {
+    const compaction = makeAnchoredBrowserCompaction();
+    const messages: ChatMessage[] = [
+      { role: "user", content: "제약: 반드시 work/report.md 에 저장." },
+      { role: "assistant", content: "확인했습니다." },
+      { role: "user", content: "tail" },
+    ];
+    let lastRecap = "";
+    for (let i = 0; i < 5; i++) {
+      const res = await compaction.compact({ messages, keepTail: 1, targetTokens: 800 });
+      lastRecap = res.recap;
+    }
+    expect(lastRecap).toContain("2 earlier messages compacted");
+    expect(lastRecap).not.toContain("10 earlier messages compacted");
+  });
+
+  it("Finding #5: saveState가 hang되어도 req.signal abort 시 지연 없이 압축 결과를 반환한다", async () => {
+    const compaction = makeAnchoredBrowserCompaction({
+      saveState: () => new Promise<void>(() => {
+        // intentionally never settles
+      }),
+    });
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 50);
+
+    const t0 = performance.now();
+    const res = await compaction.compact({
+      messages: [
+        { role: "user", content: "예산 14,800,000원 확정" },
+        { role: "user", content: "tail" },
+      ],
+      keepTail: 1,
+      targetTokens: 800,
+      signal: ac.signal,
+    });
+    const elapsed = performance.now() - t0;
+
+    expect(elapsed).toBeLessThan(350);
+    expect(res.droppedCount).toBe(1);
+    expect(res.recap).toContain("14,800,000원");
+  });
+
+  it("Finding #6: 동일 세션의 동시 compact() 호출이 직렬화되어 상태를 유실하지 않는다", async () => {
+    let saved: AnchoredCompactionState | undefined;
+    const compaction = makeAnchoredBrowserCompaction({
+      loadState: async () => {
+        await new Promise((r) => setTimeout(r, 15));
+        return saved;
+      },
+      saveState: async (st) => {
+        await new Promise((r) => setTimeout(r, 15));
+        saved = st;
+      },
+    });
+
+    const msgA: ChatMessage[] = [
+      { role: "user", content: "제약: 외부 클라우드 전송 금지." },
+      { role: "user", content: "tail-shared" },
+    ];
+    const msgB: ChatMessage[] = [
+      { role: "user", content: "tail-shared" },
+      { role: "user", content: "예산 14,800,000원 확정" },
+      { role: "user", content: "tail-b" },
+    ];
+
+    const [resA, resB] = await Promise.all([
+      compaction.compact({ messages: msgA, keepTail: 1, targetTokens: 800 }),
+      compaction.compact({ messages: msgB, keepTail: 1, targetTokens: 800 }),
+    ]);
+
+    expect(resA.recap).toContain("외부 클라우드 전송 금지");
+    expect(resB.recap).toContain("외부 클라우드 전송 금지");
+    expect(resB.recap).toContain("14,800,000원");
+  });
 });
 
 describe("startBrowserAgent — CompactionPort 패스스루 통합 계약", () => {
@@ -419,6 +569,73 @@ describe("startBrowserAgent — CompactionPort 패스스루 통합 계약", () =
     expect(seenMessages).toHaveLength(1);
     expect(seenMessages[0]!.length).toBe(5);
     expect(seenPrompts[0]).toBeUndefined();
+
+    agent.stop();
+  });
+
+  it("Finding #1 통합: startBrowserAgent 단일 인스턴스에서 서로 다른 sessionId 간 요약 상태가 격리된다", async () => {
+    const promptsBySession: Record<string, string | undefined> = {};
+    let currentReqIdx = 0;
+    const reqSessionOrder = ["sess-alpha", "sess-beta"];
+    const provider: ProviderPort = {
+      async *chat(_cfg: ProviderConfig, _msgs: readonly ChatMessage[], opts: ProviderChatOpts): AsyncIterable<ProviderChunk> {
+        const sid = reqSessionOrder[currentReqIdx++] ?? "unknown";
+        promptsBySession[sid] = opts.systemPrompt;
+        yield { kind: "text", text: "ok" };
+        yield { kind: "finish" };
+      },
+    };
+
+    const agent = startBrowserAgent({
+      port: port1,
+      provider,
+      compaction: makeAnchoredBrowserCompaction(),
+      compactThresholdTokens: 5,
+      compactKeepTail: 1,
+      compactTargetTokens: 800,
+      diag: { log: () => {}, debug: () => {} },
+    });
+
+    port2.postMessage(JSON.stringify({
+      type: "chat_request",
+      requestId: "iso-a",
+      sessionId: "sess-alpha",
+      provider: { provider: "fake", model: "m" },
+      messages: [
+        { role: "user", content: "목표: 고객사 A 제안서. 제약: 반드시 work/secretA.md 에 저장. 예산 12,500,000원 확정." },
+        { role: "assistant", content: "알겠습니다." },
+        { role: "user", content: "다음 진행" },
+      ],
+    }));
+
+    await waitFor(
+      () => lines.some((l) => parseLine(l)?.requestId === "iso-a" && parseLine(l)?.type === "finish"),
+      2500,
+      "iso-a finish",
+    );
+
+    port2.postMessage(JSON.stringify({
+      type: "chat_request",
+      requestId: "iso-b",
+      sessionId: "sess-beta",
+      provider: { provider: "fake", model: "m" },
+      messages: [
+        { role: "user", content: "목표: 개인 여행 일정 작성" },
+        { role: "user", content: "장소는 제주 확정" },
+        { role: "user", content: "일정표 작성해줘" },
+      ],
+    }));
+
+    await waitFor(
+      () => lines.some((l) => parseLine(l)?.requestId === "iso-b" && parseLine(l)?.type === "finish"),
+      2500,
+      "iso-b finish",
+    );
+
+    expect(promptsBySession["sess-alpha"]).toContain("work/secretA.md");
+    expect(promptsBySession["sess-beta"]).toContain("제주");
+    expect(promptsBySession["sess-beta"]).not.toContain("secretA");
+    expect(promptsBySession["sess-beta"]).not.toContain("12,500,000원");
 
     agent.stop();
   });
