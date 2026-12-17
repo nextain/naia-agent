@@ -1,12 +1,12 @@
 # naia-agent 아키텍처 — brain 반쪽 (온보딩)
 
 > agent 는 os→agent→adk 의 **뇌/처리**다. 전체 사상(직교 2축·인지 계층·UC 추가 레시피)의 SoT 는
-> [naia-os](https://github.com/nextain/naia-os) 측 `docs/ARCHITECTURE.md`. 이 문서는 agent(brain) 측 구체만 다룬다.
+> [naia-shell](https://github.com/nextain/naia-shell) 측 `docs/ARCHITECTURE.md`. 이 문서는 agent(brain) 측 구체만 다룬다.
 
 ## 1. 위치
 
 ```
-naia-os(UI) ──gRPC──> [ naia-agent ] ──저장/불러오기──> naia-adk(settings SoT)
+naia-shell(UI) ──gRPC──> [ naia-agent ] ──저장/불러오기──> naia-adk(settings SoT)
 ```
 - 셸이 spawn → agent 가 stdout 에 `GRPC_LISTENING <addr>` 출력 → 셸 tonic 클라가 connect.
 - agent 는 `SetWorkspace(adkPath)` 로 naia-adk settings 로딩 → provider/model 구성. 키는 OS 키체인(평문 금지).
