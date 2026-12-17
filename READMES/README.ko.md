@@ -8,12 +8,16 @@
   <a href="https://www.naia.land/ko"><img alt="라이브 웹 앱" src="https://img.shields.io/badge/live%20web%20app-www.naia.land%2Fko-2563EB" /></a>
 </p>
 
-# naia-agent — 헤드리스 AI 에이전트 런타임과 서브에이전트 오케스트레이터
+# naia-agent — 브라우저 Web Worker & CLI/gRPC AI 에이전트 런타임
 
-*Naia Visual Agent 뒤의 헤드리스 두뇌입니다. 메시지를 받으면 장기 기억을
-떠올리고, 토큰 예산 안에 대화를 조립하고, LLM을 호출하고, 도구를 실행한 뒤
-답을 스트리밍으로 돌려줍니다. 그 사이 실제 일을 하는 서브에이전트를 감독하고,
-꾸밈없는 숫자로 보고합니다.*
+*NAIA의 공용 에이전트 코어입니다. 메시지를 받으면 장기 기억을 떠올리고, 토큰
+예산 안에 대화를 조립하고, LLM을 호출하고, 도구를 실행한 뒤 답을 스트리밍으로
+돌려줍니다. 브라우저에서는 Web Worker로, 데스크톱/터미널에서는 헤드리스
+CLI/gRPC 런타임과 서브에이전트 오케스트레이션으로 동작합니다.*
+
+`www.naia.land/app`(브라우저 Web Worker, `src/main/composition/browser-agent.ts`
+기반 WebLLM·클라우드·OPFS 작업 공간 도구·앵커드 압축)와 터미널/데스크톱 gRPC
+헤드리스 오케스트레이션을 함께 지원합니다.
 
 "이 버그 고쳐줘"를 주면 맞는 코딩 에이전트를 띄우고, 작업 공간 변경을 지켜보다
 test/lint/build를 돌린 뒤, 파일 몇 개가 바뀌고 검증이 통과했는지 숫자로 답합니다.
@@ -41,6 +45,12 @@ test/lint/build를 돌린 뒤, 파일 몇 개가 바뀌고 검증이 통과했�
 - **장기 기억 (WHO).** [naia-memory](https://github.com/nextain/naia-memory) recall/save가 기본 켜짐 — 사용자가 누구인지, 지난 턴에서 무엇이 남았는지.
 - **지식 컴파일러 (WHAT).** [naia-kb-compiler](https://github.com/nextain/naia-kb-compiler)가 자료를 오프라인으로 `kb.json`에 컴파일하고 `skill_knowledge_search` / `ask` 도구로 제공 — 작업 공간에서 무엇이 사실인지.
 - **정직한 보고.** `WorkspacePort`가 git diff를 요약하고, `VerifierPort`가 test/lint/build를 실행(never-throws)한 뒤, 바뀐 파일 수와 검증 결과, 종료 코드(`0` 통과 · `2` 검증 실패 · `3` 세션 실패)로 세션을 닫습니다.
+
+## 실행 모드와 로드맵
+
+- **브라우저 Web Worker (`www.naia.land/app`).** `naia-shell` 웹 빌드가 번들합니다. `startBrowserAgent`가 Worker 안에서 턴 루프를 연결하고, `makeWebLLMProvider`가 온디바이스 WebLLM과 클라우드 provider를 함께 제공하고, `makeBrowserReadTools`가 OPFS 작업 공간 읽기를 노출합니다. `naia-memory` 회수/저장과 `naia-kb-compiler` 지식 검색도 같은 포트로 연결됩니다.
+- **CLI / gRPC 헤드리스 오케스트레이터.** 터미널·데스크톱 셸 모드로 gRPC 너머 외부 코딩 에이전트 — Claude Code, Codex, OpenCode, Antigravity, 로컬 OpenAI 호환 LLM — 를 감독합니다. 이벤트 스트림 전달, 깨끗한 중단, 작업 공간 diff 검증, 숫자로 된 정직한 보고까지.
+- **로드맵 (`naia-shell = 웹 + 브리지`).** `naia-agent`는 브라우저 WASM(`Vivari`) 안 Codex 기반 게스트 에이전트 표준 + `naia-bridge`로 수렴합니다. 웹과 데스크톱이 하나의 통합 에이전트 코어를 공유합니다.
 
 ## 생태계
 

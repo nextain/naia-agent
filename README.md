@@ -6,12 +6,18 @@
   <a href="https://www.naia.land/en"><img alt="Live web app" src="https://img.shields.io/badge/live%20web%20app-www.naia.land%2Fen-2563EB" /></a>
 </p>
 
-# naia-agent — headless AI agent runtime & sub-agent orchestrator
+# naia-agent — Browser Web Worker & CLI/gRPC AI agent runtime
 
-*The headless brain behind the Naia Visual Agent: it takes a message, recalls
-long-term memory, assembles the conversation inside the token budget, calls the
-LLM, runs tools, and streams the answer back — while supervising sub-agents
-that do the actual work and reporting back honest numbers.*
+*The shared agent core behind NAIA: it takes a message, recalls long-term
+memory, assembles the conversation inside the token budget, calls the LLM,
+runs tools, and streams the answer back — in the browser as a Web Worker and
+on the desktop/terminal as a headless CLI/gRPC runtime with sub-agent
+orchestration.*
+
+It powers both `www.naia.land/app` (browser Web Worker via
+`src/main/composition/browser-agent.ts` with WebLLM, cloud, OPFS workspace
+tools, and anchored compaction) and terminal/desktop gRPC headless
+orchestration.
 
 Give it "fix this bug" and it spawns the right coding agent, watches the
 workspace change, runs test/lint/build, and answers with how many files changed
@@ -40,6 +46,12 @@ the agent handles the rest from the settings it loaded at startup (naia-adk).
 - **Long-term memory (WHO).** [naia-memory](https://github.com/nextain/naia-memory) recall/save wired on by default — who the user is and what survived past turns.
 - **Knowledge compiler (WHAT).** [naia-kb-compiler](https://github.com/nextain/naia-kb-compiler) compiles materials offline into `kb.json` and serves `skill_knowledge_search` / `ask` tools — what is true in the workspace.
 - **Honest reporting.** `WorkspacePort` summarizes the git diff, `VerifierPort` runs test/lint/build (never-throws), and the session ends with files-changed plus verification results and an exit code (`0` pass · `2` verify failed · `3` session failed).
+
+## Runtime modes & roadmap
+
+- **Browser Web Worker (`www.naia.land/app`).** Bundled by the `naia-shell` web build: `startBrowserAgent` wires the turn loop in a Worker, `makeWebLLMProvider` serves on-device WebLLM alongside cloud providers, `makeBrowserReadTools` exposes OPFS workspace reads, with `naia-memory` recall/save and `naia-kb-compiler` knowledge search wired through the same ports.
+- **CLI / gRPC headless orchestrator.** Terminal and desktop-shell mode over gRPC supervises external coding agents — Claude Code, Codex, OpenCode, Antigravity, local OpenAI-compatible LLMs — with event-stream forwarding, clean interrupt, workspace-diff verification, and honest numeric reports.
+- **Roadmap (`naia-shell = Web + Bridge`).** `naia-agent` converges onto the Codex-based guest agent standard inside browser WASM (`Vivari`) plus `naia-bridge`, so web and desktop share one unified agent core.
 
 ## Ecosystem
 
