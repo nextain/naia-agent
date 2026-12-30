@@ -2,7 +2,7 @@
 # naia-agent에 기여하기
 
 > naia-agent는 naia의 **뇌**입니다 — 대화를 처리하고, 기억을 떠올려 답에 반영하고, 도구(스킬)와 대규모 언어 모델(LLM)을 연결하는 런타임입니다.
-> 셸(naia-os)이 gRPC로 메시지를 던지면, 이 런타임이 *기억 회상 → LLM 호출 → 저장*을 처리해 결과를 돌려줍니다.
+> 셸(naia-shell)이 gRPC로 메시지를 던지면, 이 런타임이 *기억 회상 → LLM 호출 → 저장*을 처리해 결과를 돌려줍니다.
 > 이 문서는 처음 오신 분이 "무엇을, 어떻게" 도울 수 있는지 안내합니다.
 
 ## 처음이라면 — 가장 빠른 첫 기여 (15분)
@@ -10,7 +10,7 @@
 위에 "gRPC"·"런타임" 같은 말이 나와도 겁먹지 마세요. **첫 기여에는 그런 걸 몰라도 됩니다.**
 오타·문서·번역·작은 버그·테스트 보강 같은 작은 변경은 아래 게이트(P01~P05)를 거치지 않고 이슈 하나면 됩니다. naia-agent는 **순수 Node.js**라 Rust 같은 무거운 도구도 필요 없습니다.
 
-준비: [Node.js](https://nodejs.org/) 22 이상 설치 → `corepack enable && corepack prepare pnpm@10 --activate`(pnpm 켜기) → (`naia-memory` 함께 clone — 아래 [5. 개발 환경 준비](#5-개발-환경-준비) 참고) → `pnpm install`. 확인: `node -v`, `pnpm -v`.
+준비: [Node.js](https://nodejs.org/) 22 이상 설치 → `corepack enable && corepack prepare pnpm@10 --activate`(pnpm 켜기) → (`naia-memory`·`naia-kb-compiler` 함께 clone 및 빌드 — 아래 [5. 개발 환경 준비](#5-개발-환경-준비) 참고) → `pnpm install`. 확인: `node -v`, `pnpm -v`.
 
 AI 코딩 도구(Cursor, Claude Code 등)를 쓰신다면, 이 폴더를 연 뒤 아래를 그대로 복사해 붙여 보세요:
 
@@ -22,15 +22,18 @@ AI 코딩 도구(Cursor, Claude Code 등)를 쓰신다면, 이 폴더를 연 뒤
 
 ## 1. 누구의 허락도 필요 없습니다
 
-먼저 저장소를 내려받습니다. ⚠️ `naia-agent` 의 `package.json` 은 옆 레포 `naia-memory` 를 로컬 경로
-(`file:../../naia-memory`)로 참조하므로, **그냥 단독 clone 하면 `pnpm install` 이 실패**합니다.
-아래 레이아웃으로 함께 내려받으세요(상세 = [5. 개발 환경 준비](#5-개발-환경-준비)).
+먼저 저장소를 내려받습니다. ⚠️ `naia-agent` 의 `package.json` 은 형제 레포 `naia-memory`(`file:../naia-memory`)와
+`naia-kb-compiler`(`file:../naia-kb-compiler`)를 로컬 경로로 참조하므로, **그냥 단독 clone 하면 `pnpm install` 이 실패**합니다.
+아래 레이아웃으로 함께 내려받고 형제 패키지를 먼저 빌드하세요(상세 = [5. 개발 환경 준비](#5-개발-환경-준비)).
 
 ```bash
 mkdir naia-stack && cd naia-stack
+git clone https://github.com/nextain/naia-agent.git
 git clone https://github.com/nextain/naia-memory.git
-git clone https://github.com/nextain/naia-agent.git dev/naia-agent
-cd dev/naia-agent     # ← 여기서 pnpm install (naia-stack/naia-memory 형제 필요)
+git clone https://github.com/nextain/naia-kb-compiler.git
+(cd naia-memory && pnpm install && pnpm build)
+(cd naia-kb-compiler && pnpm install && pnpm build)
+cd naia-agent && pnpm install
 ```
 
 그다음 사용하는 AI 코딩 도구(Claude Code, Cursor, GitHub Copilot, Gemini CLI 등)에서 이 폴더를 열고, 모국어로 이렇게 물어보세요.
@@ -79,27 +82,30 @@ naia-agent는 **순수 Node.js 런타임**입니다(셸과 달리 Rust·Tauri가
 
 **준비물**
 
-- [Node.js](https://nodejs.org/) 22 이상, [pnpm](https://pnpm.io/) 9 이상
+- [Node.js](https://nodejs.org/) 22 이상, [pnpm](https://pnpm.io/) 10 이상 (`packageManager: pnpm@10`)
 
 **설치와 실행**
 
 ```bash
-pnpm install   # 의존성 설치 (naia-memory 함께 clone 필요 — 아래 참고)
+pnpm install   # 의존성 설치 (naia-memory·naia-kb-compiler 형제 clone 및 빌드 필요 — 아래 참고)
 pnpm build     # 타입스크립트 빌드 (tsc -p tsconfig.json)
 pnpm test      # 단위·계약 테스트 (vitest)
 ```
 
-> ⚠️ **`naia-memory` 를 아래 레이아웃으로 함께 clone.**
-> **왜?** `package.json` 이 옆 레포 `naia-memory` 를 로컬 폴더에서 바로 가져오도록(`file:../../naia-memory`,
-> 배포 패키지 아님) 적혀 있어서, **딱 한 번** 아래처럼 폴더를 맞춰 두면 `pnpm install` 이 성공합니다.
+> ⚠️ **`naia-memory`와 `naia-kb-compiler`를 아래 레이아웃으로 함께 clone하고 먼저 빌드하세요.**
+> **왜?** `package.json` 이 형제 폴더 `naia-memory`(`file:../naia-memory`)와
+> `naia-kb-compiler`(`file:../naia-kb-compiler`)를 로컬 경로로 참조하므로,
+> **딱 한 번** 아래처럼 직접 형제 폴더로 맞춰 두고 두 패키지를 빌드하면 `naia-agent` 의 `pnpm install` 과 `pnpm build` 가 성공합니다.
 > (낯선 용어는 [용어 사전](../docs/glossary.md) 참고.)
 >
 > ```bash
 > mkdir naia-stack && cd naia-stack
+> git clone https://github.com/nextain/naia-agent.git
 > git clone https://github.com/nextain/naia-memory.git
-> git clone https://github.com/nextain/naia-agent.git dev/naia-agent
-> #   naia-stack/naia-memory  +  naia-stack/dev/naia-agent  ← 여기서 pnpm install
-> cd dev/naia-agent
+> git clone https://github.com/nextain/naia-kb-compiler.git
+> (cd naia-memory && pnpm install && pnpm build)
+> (cd naia-kb-compiler && pnpm install && pnpm build)
+> cd naia-agent && pnpm install
 > ```
 
 **구조 점검 (코드 작성 전에 한 번)**
@@ -153,7 +159,7 @@ naia-agent는 **헥사고날(hexagonal, 포트·어댑터) 구조**로 되어 �
 - **헥사고날 레이어** — `domain/`(순수 로직, 입출력 없음) · `app/`(흐름 조율) · `ports/`(경계 인터페이스) · `adapters/`(외부 연결 구현) · `composition/`(조립)
 - **제공자(provider) 라우팅** — 어떤 LLM으로 보낼지 고르고 호출하는 부분
 - **기억(naia-memory) 연동** — 대화를 떠올려 답에 반영하고, 새 대화를 저장하는 부분
-- **naia-os ↔ naia-agent 경계(wire) 계약** — 셸(naia-os)과 런타임(naia-agent)이 gRPC로 주고받는 메시지 형식
+- **naia-shell ↔ naia-agent 경계(wire) 계약** — 셸(naia-shell)과 런타임(naia-agent)이 gRPC로 주고받는 메시지 형식
 
 자세한 설계는 [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md)를 참고하세요. 작업을 시작하려면 [GitHub Issues](https://github.com/nextain/naia-agent/issues)에 제안 이슈를 먼저 열거나 [Discord](https://discord.gg/FGYJN7auty)에서 문의해 주세요.
 
