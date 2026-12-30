@@ -59,7 +59,8 @@ export function estimateConversationTokens(text: string): number {
   return cjk * CJK_TOKENS_PER_CHAR + otherNonAscii * OTHER_NON_ASCII_TOKENS_PER_UNIT +
     asciiSymbols * ASCII_SYMBOL_TOKENS_PER_CHAR + plainAscii / CHARS_PER_TOKEN;
 }
-const DEFAULT_MAX_TOKENS = 6000;
+export const DEFAULT_CONVERSATION_MAX_TOKENS = 64_000;
+const DEFAULT_MAX_TOKENS = DEFAULT_CONVERSATION_MAX_TOKENS;
 const PER_MESSAGE_OVERHEAD_CHARS = 16; // role markers / framing per message
 
 export function conversationMessageCost(m: ChatMessage): number {

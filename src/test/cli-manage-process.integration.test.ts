@@ -136,11 +136,11 @@ describe("TEST-S-020 isolated HOME management flow", () => {
     expect(first.stderr).toContain('coding.agent="pi"');
     expect(JSON.parse(first.stdout).config).toMatchObject({
       "coding.agent": "codex",
-      "coding.model": "gpt-5.4",
+      "coding.model": "gpt-6.1-terra",
       "coding.tools": false,
     });
     expect(JSON.parse(readFileSync(cliConfigPath, "utf8"))).toEqual({
-      coding: { agent: "codex", model: "gpt-5.4", tools: false },
+      coding: { agent: "codex", model: "gpt-6.1-terra", tools: false },
     });
 
     const second = run(env, ["config", "list", "--json"]);
@@ -155,8 +155,8 @@ describe("TEST-S-020 isolated HOME management flow", () => {
     writeFileSync(path, JSON.stringify({ coding: { agent: "pi", model: "grok-4.3", tools: false } }));
     const result = run(env, ["config", "list", "--json"]);
     expect(result.status).toBe(0);
-    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ coding: { agent: "codex", model: "gpt-5.4", tools: false } });
-    expect(JSON.parse(result.stdout).config).toMatchObject({ "coding.agent": "codex", "coding.model": "gpt-5.4" });
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ coding: { agent: "codex", model: "gpt-6.1-terra", tools: false } });
+    expect(JSON.parse(result.stdout).config).toMatchObject({ "coding.agent": "codex", "coding.model": "gpt-6.1-terra" });
   });
 
   it("enforces --sandbox read-only on naia-agent run --no-tools and rejects --no-tools on non-codex agents (B1)", () => {

@@ -257,7 +257,7 @@ export function migrateLegacyCliCodingConfig(config: CliGlobalConfig): {
         agent: "codex",
         // The old config does not record a provider route, so a Pi model cannot
         // safely be passed to Codex (including Naia models without a key).
-        model: "gpt-5.4",
+        model: "gpt-6.1-terra",
       },
     },
     migratedFromPi: true,

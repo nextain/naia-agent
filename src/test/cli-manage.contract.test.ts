@@ -89,7 +89,7 @@ describe("SPEC-019 allowlisted config and precedence", () => {
 
     const migrated = migrateLegacyCliCodingConfig({ coding: { agent: "pi", model: "gpt-5.4", tools: false } });
     expect(migrated.migratedFromPi).toBe(true);
-    expect(migrated.config).toEqual({ coding: { agent: "codex", model: "gpt-5.4", tools: false } });
+    expect(migrated.config).toEqual({ coding: { agent: "codex", model: "gpt-6.1-terra", tools: false } });
     expect(applyCodingDefaults(["task"], { coding: { agent: "pi", model: "gpt-5.4", tools: false } }))
       .toEqual(["task", "--agent", "codex", "--model", "gpt-5.4", "--no-tools"]);
   });

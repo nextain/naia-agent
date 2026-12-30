@@ -411,7 +411,7 @@ export function makeCodexSubAgent(opts: SubAgentCodexOptions = {}): SubAgentPort
         try {
           const tmpBase = sourceEnv.TMPDIR || sourceEnv.TMP || sourceEnv.TEMP || tmpdir();
           const configDir = configDirBase ?? join(tmpBase, "naia-codex-catalog");
-          const slugs = Array.from(new Set([effectiveModel ?? "gpt-5.4", "gpt-5.4", "codex-default"]));
+          const slugs = Array.from(new Set([effectiveModel ?? "gpt-6.1-terra", "gpt-6.1-terra", "codex-default"]));
           const catalogPath = writeCodexModelCatalogFile(
             configDir,
             {

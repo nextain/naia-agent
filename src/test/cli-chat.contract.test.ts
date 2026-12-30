@@ -71,6 +71,14 @@ describe("chooseProviderConfig", () => {
     expect(r.ok).toBe(true);
     if (r.ok) { expect(r.config).toMatchObject({ provider: "anthropic", model: PROVIDER_DEFAULT_MODEL.anthropic, apiKey: "sk-ok" }); expect(r.source).toBe("flag"); }
   });
+  it("codex 계열 기본 모델은 gpt-6.1-terra", () => {
+    expect(PROVIDER_DEFAULT_MODEL.codex).toBe("gpt-6.1-terra");
+    expect(PROVIDER_DEFAULT_MODEL["codex-ax"]).toBe("gpt-6.1-terra");
+    expect(PROVIDER_DEFAULT_MODEL["codex-exec"]).toBe("gpt-6.1-terra");
+    const r = chooseProviderConfig({ argProvider: "codex", envKey: noEnv });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.config).toMatchObject({ provider: "codex", model: "gpt-6.1-terra" });
+  });
   it("flag — 기본 모델 없는 provider 는 --model 필수", () => {
     const r = chooseProviderConfig({ argProvider: "openai", envKey: noEnv });
     expect(r.ok).toBe(false);

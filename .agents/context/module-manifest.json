@@ -81,6 +81,14 @@
       "contract": "docs/progress/99.dev-comm/FR-COMPACT-compaction-host-loop-contract-2026-06-21.md",
       "note": "CompactionPort — 예산 압박 시 head 요약(compact)+영속(attachHandoff). 구현=adapters/naia-memory(MemorySystem 위임). budgeted-conversation 드롭형은 폴백."
     },
+    "src/main/adapters/anchored-browser-compaction.ts": {
+      "layer": "adapters",
+      "uc": [
+        "UC-compaction"
+      ],
+      "contract": "docs/browser-compaction.md",
+      "note": "브라우저 환경(Web Worker 포함)용 결정론적 앵커 압축 CompactionPort 어댑터 (외부 LLM·Node 내장 모듈 비의존)."
+    },
     "src/main/adapters/budgeted-conversation.ts": {
       "layer": "adapters",
       "uc": [

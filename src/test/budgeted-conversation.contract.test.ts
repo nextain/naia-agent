@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { conversationMessageCost, estimateConversationTokens, makeBudgetedConversation } from "../main/adapters/budgeted-conversation.js";
+import { conversationMessageCost, DEFAULT_CONVERSATION_MAX_TOKENS, estimateConversationTokens, makeBudgetedConversation } from "../main/adapters/budgeted-conversation.js";
 import { threadToolRound, type ChatMessage } from "../main/domain/chat.js";
 
 // @spec SPEC-007  (REQ-009 / UC-012 — 토큰예산 대화 압축)
@@ -81,7 +81,7 @@ describe("budgeted-conversation (SPEC-007) — 토큰예산 대화 조립", () =
 it("CJK 20k history is bounded by 6000 tokens", () => {
   const messages = Array.from({ length: 20 }, () => m("assistant", "한".repeat(1000)));
   messages.push(m("user", "최근"));
-  const out = makeBudgetedConversation().assemble({ messages });
+  const out = makeBudgetedConversation({ maxTokens: 6000 }).assemble({ messages });
   expect(out.messages.reduce((n, x) => n + x.content.length, 0)).toBeLessThanOrEqual(6000);
 });
 it("English keeps the existing 4 chars/token boundary", () => {
@@ -115,5 +115,29 @@ describe("#176 검수 지적 2·4 — 합성 user 와 비-CJK 비용", () => {
     expect(estimateConversationTokens("。、「」…".repeat(200))).toBeGreaterThanOrEqual(1000);
     expect(estimateConversationTokens("{\"a\":1,\"b\":[1,2,3],\"c\":\"x\"}\n".repeat(160))).toBeGreaterThanOrEqual(1800);
     expect(conversationMessageCost(m("user", "봐줘", { inlineImages: [{ mimeType: "image/png", data: "A".repeat(40000) }] }))).toBeGreaterThanOrEqual(1000);
+  });
+});
+
+describe("기본 대화 컨텍스트 예산 확대 (64,000 토큰)", () => {
+  it("DEFAULT_CONVERSATION_MAX_TOKENS 를 64,000으로 노출한다", () => {
+    expect(DEFAULT_CONVERSATION_MAX_TOKENS).toBe(64_000);
+  });
+
+  it("기본 makeBudgetedConversation()은 25,000자 systemPrompt 와 6개 이상 멀티턴 메시지를 전원 보존한다", () => {
+    const conv = makeBudgetedConversation();
+    const systemPrompt = "S".repeat(25_000);
+    const messages: ChatMessage[] = [
+      m("user", "1턴 질문: 어제 얘기한 프로젝트 일정 기억해?"),
+      m("assistant", "1턴 답변: 네, 금요일 마일스톤 정리했습니다."),
+      m("user", "2턴 질문: 디자인 시안 피드백은 반영됐어?"),
+      m("assistant", "2턴 답변: 헤더 레이아웃과 폰트 크기를 수정했습니다."),
+      m("user", "3턴 질문: 테스트 커버리지 목표도 알려줘"),
+      m("assistant", "3턴 답변: 핵심 경로 회귀 테스트 100% 통과가 목표입니다."),
+      m("user", "4턴 질문: 그럼 다음 단계로 넘어가자"),
+    ];
+    const out = conv.assemble({ messages, systemPrompt });
+    expect(out.systemPrompt).toBe(systemPrompt);
+    expect(out.messages).toHaveLength(messages.length);
+    expect(out.messages.map((x) => x.content)).toEqual(messages.map((x) => x.content));
   });
 });
