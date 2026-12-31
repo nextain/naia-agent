@@ -46,6 +46,12 @@ import {
 
 export type { SpawnFn, ResolvedBin, ResolveCommandOptions };
 
+export interface CodexMcpServerConfig {
+  readonly command: string;
+  readonly args?: readonly string[];
+  readonly env?: Readonly<Record<string, string>>;
+}
+
 export interface SubAgentCodexOptions {
   /** 프로바이더 식별자 ("codex" | "openai-codex" | "naia" | "nextain" | "local" | "ollama" | "vllm" | "lmstudio" | "local-*"). */
   readonly provider?: string;
@@ -53,6 +59,8 @@ export interface SubAgentCodexOptions {
   readonly model?: string;
   /** --no-tools 지정 시 읽기 전용 샌드박스(--sandbox read-only) 및 도구 비활성화로 실행. */
   readonly noTools?: boolean;
+  /** 동적 stdio MCP 서버 주입 설정(--ignore-user-config 및 관리형 CODEX_HOME 격리 유지). */
+  readonly mcpServers?: Readonly<Record<string, CodexMcpServerConfig>>;
   /** Codex CLI model_reasoning_effort. Kept separate from the model id so role profiles remain explicit. */
   readonly reasoningEffort?: "low" | "medium" | "high" | "xhigh";
   /** --skip-git-repo-check(기본 true — sub-agent 가 비-git workdir 도 동작하도록). */
@@ -149,6 +157,29 @@ function codexFailureClass(raw: RawCodexEvent): string {
   return "unspecified";
 }
 
+const MCP_SERVER_NAME_RE = /^[A-Za-z0-9_-]+$/;
+const MCP_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const MCP_FAILURE_STATUSES = new Set(["failed", "error", "cancelled", "rejected", "unrouted", "unknown_tool"]);
+
+function parseMcpToolArguments(raw: unknown): Record<string, unknown> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+      return { raw };
+    } catch {
+      return { raw };
+    }
+  }
+  if (typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  return undefined;
+}
+
 /** 단일 JSONL 줄 → SubAgentEvent 0~1개. malformed/빈줄/무관 type = null(드롭, no crash). */
 export function codexLineToEvent(line: string): SubAgentEvent | null {
   const trimmed = line.trim();
@@ -176,7 +207,32 @@ export function codexLineToEvent(line: string): SubAgentEvent | null {
         const text = typeof item.text === "string" ? item.text : "";
         return text.length > 0 ? { kind: "text_delta", text } : null;
       }
-      if (item.type === "command_execution" || item.type === "file_change" || item.type === "file_edit" || item.type === "mcp_tool_call") {
+      if (item.type === "mcp_tool_call") {
+        const toolName =
+          typeof item.tool === "string" && item.tool.trim().length > 0
+            ? item.tool.trim()
+            : typeof item.name === "string" && item.name.trim().length > 0
+              ? item.name.trim()
+              : item.type;
+        const parsedArgs = parseMcpToolArguments(item.arguments !== undefined ? item.arguments : item.input);
+        const statusStr = typeof item.status === "string" ? item.status.trim().toLowerCase() : "";
+        const resultObj =
+          item.result !== null && typeof item.result === "object" && !Array.isArray(item.result)
+            ? (item.result as Record<string, unknown>)
+            : undefined;
+        const hasError =
+          MCP_FAILURE_STATUSES.has(statusStr)
+          || Boolean(item.error)
+          || Boolean(item.isError)
+          || Boolean(resultObj?.isError);
+        return {
+          kind: "tool_use_end",
+          tool: toolName,
+          ok: !hasError,
+          ...(parsedArgs !== undefined ? { arguments: parsedArgs } : {}),
+        };
+      }
+      if (item.type === "command_execution" || item.type === "file_change" || item.type === "file_edit") {
         return { kind: "tool_use_end", tool: item.type, ok: true };
       }
       return null;
@@ -330,6 +386,7 @@ export function makeCodexSubAgent(opts: SubAgentCodexOptions = {}): SubAgentPort
             "-c", 'model_providers.naia.env_key="NAIA_BRIDGE_TOKEN"',
             "-c", `model_catalog_json=${JSON.stringify(catalogPath)}`,
             "-c", "features.memory_tool=false",
+            "-c", "features.apps=false",
           );
           if (effectiveModel === "motif-3") {
             bridgeConfigArgs.push("-c", `model_context_window=${NAIA_MODEL_METADATA["motif-3"].contextWindow}`);
@@ -363,6 +420,7 @@ export function makeCodexSubAgent(opts: SubAgentCodexOptions = {}): SubAgentPort
             "-c", `model_providers.${userOwned.id}.wire_api="responses"`,
             "-c", `model_catalog_json=${JSON.stringify(catalogPath)}`,
             "-c", "features.memory_tool=false",
+            "-c", "features.apps=false",
           );
         } catch (e) {
           return endedSession(`user-owned codex configuration failed: ${(e as Error).message}`);
@@ -401,6 +459,7 @@ export function makeCodexSubAgent(opts: SubAgentCodexOptions = {}): SubAgentPort
             "-c", 'model_providers.local.wire_api="responses"',
             "-c", `model_catalog_json=${JSON.stringify(catalogPath)}`,
             "-c", "features.memory_tool=false",
+            "-c", "features.apps=false",
           );
         } catch (e) {
           return endedSession(`local codex configuration failed: ${(e as Error).message}`);
@@ -428,6 +487,7 @@ export function makeCodexSubAgent(opts: SubAgentCodexOptions = {}): SubAgentPort
           bridgeConfigArgs.push(
             "-c", `model_catalog_json=${JSON.stringify(catalogPath)}`,
             "-c", "features.memory_tool=false",
+            "-c", "features.apps=false",
           );
         } catch (e) {
           return endedSession(`codex noTools catalog configuration failed: ${(e as Error).message}`);
@@ -436,6 +496,30 @@ export function makeCodexSubAgent(opts: SubAgentCodexOptions = {}): SubAgentPort
 
       if (effectiveNoTools) {
         bridgeConfigArgs.push(...CODEX_NO_TOOLS_CONFIG_FLAGS);
+      } else if (opts.mcpServers) {
+        for (const [serverName, serverCfg] of Object.entries(opts.mcpServers)) {
+          if (!MCP_SERVER_NAME_RE.test(serverName)) {
+            return endedSession(`codex mcpServers rejected before spawn: invalid server name '${serverName}'`);
+          }
+          if (!serverCfg || typeof serverCfg.command !== "string" || serverCfg.command.trim().length === 0) {
+            return endedSession(`codex mcpServers rejected before spawn: server '${serverName}' requires non-empty command`);
+          }
+          bridgeConfigArgs.push("-c", `mcp_servers.${serverName}.command=${JSON.stringify(serverCfg.command)}`);
+          if (serverCfg.args !== undefined) {
+            if (!Array.isArray(serverCfg.args) || serverCfg.args.some((a) => typeof a !== "string")) {
+              return endedSession(`codex mcpServers rejected before spawn: server '${serverName}' args must be string[]`);
+            }
+            bridgeConfigArgs.push("-c", `mcp_servers.${serverName}.args=${JSON.stringify(serverCfg.args)}`);
+          }
+          if (serverCfg.env !== undefined) {
+            for (const [envKey, envVal] of Object.entries(serverCfg.env)) {
+              if (!MCP_ENV_KEY_RE.test(envKey) || typeof envVal !== "string") {
+                return endedSession(`codex mcpServers rejected before spawn: server '${serverName}' has invalid env key '${envKey}'`);
+              }
+              bridgeConfigArgs.push("-c", `mcp_servers.${serverName}.env.${envKey}=${JSON.stringify(envVal)}`);
+            }
+          }
+        }
       }
 
       let threadId: string | undefined;

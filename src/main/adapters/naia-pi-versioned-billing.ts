@@ -293,6 +293,11 @@ function stripAdditionalToolsText(text: string): string {
     .replace(/##\s*Additional\s+Tools[\s\S]*?(?=\n##\s|$)/giu, "");
 }
 
+export interface ResponsesToolNameMapping {
+  readonly name: string;
+  readonly namespace?: string;
+}
+
 /**
  * Converts a Codex `/v1/responses` request body into an OpenAI `/v1/chat/completions` request body.
  */
@@ -305,6 +310,7 @@ export function convertResponsesToChatCompletionsRequest(
     readonly reasoningByCallId?: ReadonlyMap<string, string>;
     readonly lastReasoningContent?: string;
     readonly ollamaThink?: boolean | string;
+    readonly toolNameMap?: Map<string, ResponsesToolNameMapping>;
   },
 ): Record<string, unknown> {
   const body = options.noTools ? stripToolsFromPayload(rawBody) : rawBody;
@@ -321,11 +327,14 @@ export function convertResponsesToChatCompletionsRequest(
       if (!record(item)) continue;
       if (item.type === "function_call") {
         const callId = typeof item.call_id === "string" ? item.call_id : typeof item.id === "string" ? item.id : "call_1";
+        const fcNs = typeof item.namespace === "string" ? item.namespace.trim() : "";
+        const fcRawName = typeof item.name === "string" ? item.name : "unknown";
+        const fcChatName = fcNs && fcRawName ? `${fcNs}__${fcRawName}` : fcRawName;
         const toolCall = {
           id: callId,
           type: "function",
           function: {
-            name: typeof item.name === "string" ? item.name : "unknown",
+            name: fcChatName,
             arguments: typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments ?? {}),
           },
         };
@@ -400,22 +409,78 @@ export function convertResponsesToChatCompletionsRequest(
   }
 
   if (!options.noTools && Array.isArray(body.tools)) {
-    const convertedTools = body.tools
-      .filter((t): t is Record<string, unknown> => record(t) && t.type === "function")
-      .map((t) => {
+    const convertedTools: Record<string, unknown>[] = [];
+    const usedChatNames = new Set<string>();
+    const shortNameCandidates = new Map<string, ResponsesToolNameMapping[]>();
+    const allocChatName = (preferred: string): string => {
+      let candidate = preferred;
+      let suffix = 2;
+      while (usedChatNames.has(candidate)) {
+        candidate = `${preferred}__${suffix}`;
+        suffix += 1;
+      }
+      usedChatNames.add(candidate);
+      return candidate;
+    };
+
+    for (const t of body.tools) {
+      if (!record(t)) continue;
+      if (t.type === "function") {
         const fn = record(t.function) ? t.function : t;
         const name = typeof fn.name === "string" ? fn.name : "";
-        if (!name) return null;
-        return {
+        if (!name) continue;
+        const chatName = allocChatName(name);
+        const mapping: ResponsesToolNameMapping = { name };
+        options.toolNameMap?.set(chatName, mapping);
+        if (name.includes("__")) {
+          const shortAlias = name.slice(name.lastIndexOf("__") + 2);
+          if (shortAlias) {
+            const list = shortNameCandidates.get(shortAlias) ?? [];
+            list.push(mapping);
+            shortNameCandidates.set(shortAlias, list);
+          }
+        }
+        convertedTools.push({
           type: "function",
           function: {
-            name,
+            name: chatName,
             ...(typeof fn.description === "string" ? { description: fn.description } : {}),
             parameters: record(fn.parameters) ? fn.parameters : { type: "object", properties: {} },
           },
-        };
-      })
-      .filter(Boolean);
+        });
+      } else if (t.type === "namespace" && Array.isArray(t.tools)) {
+        const nsName = typeof t.name === "string" ? t.name.trim() : "";
+        for (const sub of t.tools) {
+          if (!record(sub)) continue;
+          const fn = record(sub.function) ? sub.function : sub;
+          const subName = typeof fn.name === "string" ? fn.name : "";
+          if (!subName) continue;
+          const fullName = nsName ? `${nsName}__${subName}` : subName;
+          const chatName = allocChatName(fullName);
+          const mapping: ResponsesToolNameMapping = {
+            name: subName,
+            ...(nsName ? { namespace: nsName } : {}),
+          };
+          options.toolNameMap?.set(chatName, mapping);
+          const list = shortNameCandidates.get(subName) ?? [];
+          list.push(mapping);
+          shortNameCandidates.set(subName, list);
+          convertedTools.push({
+            type: "function",
+            function: {
+              name: chatName,
+              ...(typeof fn.description === "string" ? { description: fn.description } : {}),
+              parameters: record(fn.parameters) ? fn.parameters : { type: "object", properties: {} },
+            },
+          });
+        }
+      }
+    }
+    for (const [shortAlias, list] of shortNameCandidates.entries()) {
+      if (list.length === 1 && !options.toolNameMap?.has(shortAlias)) {
+        options.toolNameMap?.set(shortAlias, list[0]!);
+      }
+    }
     if (convertedTools.length > 0) {
       chatRequest.tools = convertedTools;
     }
@@ -459,8 +524,10 @@ export async function startCodexResponsesLoopbackBridge(
       lastError = msg;
       if (!res.headersSent) {
         res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: msg, type: "bridge_error" } }));
+      } else if (!res.writableEnded) {
+        res.end();
       }
-      res.end(JSON.stringify({ error: { message: msg, type: "bridge_error" } }));
     });
   });
 
@@ -505,14 +572,22 @@ export async function startCodexResponsesLoopbackBridge(
     const rawBody = parseObject(rawText || "{}", "Codex bridge request body is not JSON");
 
     const ollamaThink = await resolveOllamaThink();
+    const toolNameMap = new Map<string, ResponsesToolNameMapping>();
     const chatRequest = convertResponsesToChatCompletionsRequest(rawBody, {
       expectedModel: options.expectedModel,
       noTools: options.noTools,
       maxOutputTokens: options.maxOutputTokens,
       reasoningByCallId,
       lastReasoningContent,
+      toolNameMap,
       ...(ollamaThink !== undefined ? { ollamaThink } : {}),
     });
+
+    const wantsStreamingUpstream = !options.billing && rawBody.stream !== false;
+    if (wantsStreamingUpstream) {
+      chatRequest.stream = true;
+      chatRequest.stream_options = { include_usage: true };
+    }
 
     const upstreamUrl = `${options.upstreamBaseUrl.replace(/\/+$/u, "")}/chat/completions`;
     const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -548,13 +623,387 @@ export async function startCodexResponsesLoopbackBridge(
         headers,
         body: JSON.stringify(chatRequest),
       });
-      const text = await upstreamRes.text();
       if (!upstreamRes.ok) {
+        const text = await upstreamRes.text();
         lastError = `Upstream provider returned HTTP ${upstreamRes.status}`;
         res.writeHead(upstreamRes.status, { "Content-Type": "application/json" });
         res.end(text);
         return;
       }
+      const contentType = (upstreamRes.headers.get("content-type") ?? "").toLowerCase();
+      if (wantsStreamingUpstream && contentType.includes("text/event-stream") && upstreamRes.body) {
+        const turnIdx = turns.length + 1;
+        let responseId = `resp_${turnIdx}`;
+        let createdAt = Math.floor(Date.now() / 1000);
+        let responseModel = options.expectedModel;
+        let promptTokens = 0;
+        let completionTokens = 0;
+        let totalTokens = 0;
+        let cachedTokens = 0;
+        let headersWritten = false;
+        let nextOutputIndex = 0;
+        let messageStarted = false;
+        let messageOutputIndex = -1;
+        const messageItemId = `msg_${turnIdx}`;
+        const messageContentParts: string[] = [];
+        const reasoningParts: string[] = [];
+        const toolCallsMap = new Map<number, { id: string; name: string; arguments: string }>();
+
+        const ensureSseStarted = () => {
+          if (headersWritten) return;
+          headersWritten = true;
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache",
+            Connection: "keep-alive",
+          });
+          res.write(
+            `event: response.created\ndata: ${JSON.stringify({
+              type: "response.created",
+              response: {
+                id: responseId,
+                object: "response",
+                created_at: createdAt,
+                status: "in_progress",
+                model: responseModel,
+                output: [],
+              },
+            })}\n\n`,
+          );
+        };
+
+        const reader = upstreamRes.body.getReader();
+        const decoder = new TextDecoder();
+        let lineBuffer = "";
+        let done = false;
+
+        const extractSseErrorDetail = (errVal: unknown, fallbackChunk: Record<string, unknown>): string => {
+          if (typeof errVal === "string" && errVal.trim()) return errVal.trim();
+          if (record(errVal)) {
+            if (typeof errVal.message === "string" && errVal.message.trim()) return errVal.message.trim();
+            if (typeof errVal.error === "string" && errVal.error.trim()) return errVal.error.trim();
+            try {
+              return JSON.stringify(errVal);
+            } catch {
+              return "unknown upstream error";
+            }
+          }
+          if (typeof fallbackChunk.message === "string" && fallbackChunk.message.trim()) {
+            return fallbackChunk.message.trim();
+          }
+          return "unknown upstream error";
+        };
+
+        const processSseLine = (rawLine: string) => {
+          const line = rawLine.trim();
+          if (!line.startsWith("data:")) return;
+          const data = line.slice(5).trim();
+          if (!data || data === "[DONE]") {
+            if (data === "[DONE]") done = true;
+            return;
+          }
+          let chunk: Record<string, unknown>;
+          try {
+            chunk = parseObject(data, "Upstream SSE chunk is malformed JSON");
+          } catch {
+            throw new Error("Upstream SSE chunk is malformed JSON");
+          }
+          if (
+            (chunk.error !== undefined && chunk.error !== null) ||
+            chunk.type === "error" ||
+            chunk.object === "error"
+          ) {
+            const detail = extractSseErrorDetail(chunk.error, chunk);
+            throw new Error(`Upstream SSE error event: ${detail}`);
+          }
+          if (typeof chunk.id === "string" && chunk.id) responseId = chunk.id;
+          if (typeof chunk.created === "number") createdAt = chunk.created;
+          if (typeof chunk.model === "string" && chunk.model.trim()) {
+            const candidate = chunk.model.trim();
+            if (candidate.toLowerCase() !== options.expectedModel.toLowerCase()) {
+              throw new Error(
+                `Provider response model '${candidate}' does not match requested model '${options.expectedModel}'`,
+              );
+            }
+            responseModel = candidate;
+          }
+          if (record(chunk.usage)) {
+            const u = chunk.usage;
+            if (typeof u.prompt_tokens === "number") promptTokens = u.prompt_tokens;
+            if (typeof u.completion_tokens === "number") completionTokens = u.completion_tokens;
+            if (typeof u.total_tokens === "number") {
+              totalTokens = u.total_tokens;
+            } else {
+              totalTokens = promptTokens + completionTokens;
+            }
+            if (record(u.prompt_tokens_details) && typeof u.prompt_tokens_details.cached_tokens === "number") {
+              cachedTokens = u.prompt_tokens_details.cached_tokens;
+            }
+          }
+          const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
+          const firstChoice = record(choices[0]) ? choices[0] : undefined;
+          if (firstChoice && firstChoice.finish_reason === "error") {
+            const detail = extractSseErrorDetail(firstChoice.error ?? chunk.error, chunk);
+            throw new Error(`Upstream SSE error event: ${detail}`);
+          }
+          const delta = firstChoice
+            ? (record(firstChoice.delta) ? firstChoice.delta : record(firstChoice.message) ? firstChoice.message : undefined)
+            : undefined;
+          if (!delta) return;
+
+          // Strip reasoning_content / reasoning from client-facing SSE stream (never emit)
+          if (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) {
+            reasoningParts.push(delta.reasoning_content);
+          }
+
+          if (typeof delta.content === "string" && delta.content.length > 0) {
+            ensureSseStarted();
+            if (!messageStarted) {
+              messageStarted = true;
+              messageOutputIndex = nextOutputIndex++;
+              res.write(
+                `event: response.output_item.added\ndata: ${JSON.stringify({
+                  type: "response.output_item.added",
+                  output_index: messageOutputIndex,
+                  item: { type: "message", id: messageItemId, status: "in_progress", role: "assistant", content: [] },
+                })}\n\n`,
+              );
+            }
+            messageContentParts.push(delta.content);
+            res.write(
+              `event: response.output_text.delta\ndata: ${JSON.stringify({
+                type: "response.output_text.delta",
+                item_id: messageItemId,
+                output_index: messageOutputIndex,
+                content_index: 0,
+                delta: delta.content,
+              })}\n\n`,
+            );
+          }
+
+          if (Array.isArray(delta.tool_calls)) {
+            delta.tool_calls.forEach((rawTc, fallbackIdx) => {
+              if (!record(rawTc)) return;
+              const tcIdx = typeof rawTc.index === "number" ? rawTc.index : fallbackIdx;
+              const prev = toolCallsMap.get(tcIdx) ?? { id: "", name: "", arguments: "" };
+              if (typeof rawTc.id === "string" && rawTc.id) prev.id = rawTc.id;
+              const fn = record(rawTc.function) ? rawTc.function : {};
+              if (typeof fn.name === "string" && fn.name) prev.name += fn.name;
+              if (typeof fn.arguments === "string" && fn.arguments) prev.arguments += fn.arguments;
+              toolCallsMap.set(tcIdx, prev);
+            });
+          }
+        };
+
+        try {
+          try {
+            while (!done) {
+              const { value, done: streamDone } = await reader.read();
+              if (streamDone) break;
+              lineBuffer += decoder.decode(value, { stream: true });
+              const lines = lineBuffer.split(/\r?\n/u);
+              lineBuffer = lines.pop() ?? "";
+              for (const line of lines) {
+                processSseLine(line);
+                if (done) break;
+              }
+            }
+            lineBuffer += decoder.decode();
+            if (!done && lineBuffer.trim().length > 0) {
+              processSseLine(lineBuffer);
+            }
+          } finally {
+            reader.releaseLock();
+          }
+
+          if (!done) {
+            throw new Error("Upstream SSE stream ended prematurely without [DONE]");
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          lastError = msg;
+          if (!headersWritten && !res.headersSent) {
+            res.writeHead(502, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: { message: msg, type: "bridge_error" } }));
+          } else if (!res.writableEnded) {
+            res.write(
+              `event: response.failed\ndata: ${JSON.stringify({
+                type: "response.failed",
+                response: {
+                  id: responseId,
+                  object: "response",
+                  created_at: createdAt,
+                  status: "failed",
+                  model: responseModel,
+                  error: { code: "upstream_stream_error", message: msg },
+                  output: [],
+                },
+              })}\n\n`,
+            );
+            res.end();
+          }
+          return;
+        }
+
+        if (reasoningParts.length > 0) {
+          lastReasoningContent = reasoningParts.join("");
+        }
+
+        ensureSseStarted();
+
+        const outputItems: Record<string, unknown>[] = [];
+        if (messageStarted) {
+          const fullText = messageContentParts.join("");
+          const msgItem = {
+            type: "message",
+            id: messageItemId,
+            status: "completed",
+            role: "assistant",
+            content: [{ type: "output_text", text: fullText, annotations: [] }],
+          };
+          res.write(
+            `event: response.output_text.done\ndata: ${JSON.stringify({
+              type: "response.output_text.done",
+              item_id: messageItemId,
+              output_index: messageOutputIndex,
+              content_index: 0,
+              text: fullText,
+            })}\n\n`,
+          );
+          res.write(
+            `event: response.output_item.done\ndata: ${JSON.stringify({
+              type: "response.output_item.done",
+              output_index: messageOutputIndex,
+              item: msgItem,
+            })}\n\n`,
+          );
+          outputItems.push(msgItem);
+        } else if (toolCallsMap.size === 0) {
+          const emptyIdx = nextOutputIndex++;
+          const emptyItem = {
+            type: "message",
+            id: messageItemId,
+            status: "completed",
+            role: "assistant",
+            content: [{ type: "output_text", text: "", annotations: [] }],
+          };
+          res.write(
+            `event: response.output_item.added\ndata: ${JSON.stringify({
+              type: "response.output_item.added",
+              output_index: emptyIdx,
+              item: { type: "message", id: messageItemId, status: "in_progress", role: "assistant", content: [] },
+            })}\n\n`,
+          );
+          res.write(
+            `event: response.output_text.done\ndata: ${JSON.stringify({
+              type: "response.output_text.done",
+              item_id: messageItemId,
+              output_index: emptyIdx,
+              content_index: 0,
+              text: "",
+            })}\n\n`,
+          );
+          res.write(
+            `event: response.output_item.done\ndata: ${JSON.stringify({
+              type: "response.output_item.done",
+              output_index: emptyIdx,
+              item: emptyItem,
+            })}\n\n`,
+          );
+          outputItems.push(emptyItem);
+        }
+
+        const sortedToolCalls = Array.from(toolCallsMap.entries()).sort((a, b) => a[0] - b[0]);
+        for (const [tcIdx, tc] of sortedToolCalls) {
+          const callId = tc.id || `call_${turnIdx}_${tcIdx}`;
+          const itemId = `fc_${turnIdx}_${tcIdx}`;
+          const rawName = tc.name || "exec_command";
+          const restored = toolNameMap.get(rawName);
+          const restoredName = restored?.name ?? rawName;
+          const restoredNs = restored?.namespace;
+          const rawArgs = tc.arguments || "{}";
+          if (lastReasoningContent) {
+            reasoningByCallId.set(callId, lastReasoningContent);
+          }
+          const fcOutputIndex = nextOutputIndex++;
+          const fcItem = {
+            type: "function_call",
+            id: itemId,
+            call_id: callId,
+            name: restoredName,
+            ...(restoredNs ? { namespace: restoredNs } : {}),
+            arguments: rawArgs,
+            status: "completed",
+          };
+          res.write(
+            `event: response.output_item.added\ndata: ${JSON.stringify({
+              type: "response.output_item.added",
+              output_index: fcOutputIndex,
+              item: { ...fcItem, status: "in_progress", arguments: "" },
+            })}\n\n`,
+          );
+          res.write(
+            `event: response.function_call_arguments.delta\ndata: ${JSON.stringify({
+              type: "response.function_call_arguments.delta",
+              item_id: itemId,
+              output_index: fcOutputIndex,
+              delta: rawArgs,
+            })}\n\n`,
+          );
+          res.write(
+            `event: response.function_call_arguments.done\ndata: ${JSON.stringify({
+              type: "response.function_call_arguments.done",
+              item_id: itemId,
+              output_index: fcOutputIndex,
+              arguments: rawArgs,
+            })}\n\n`,
+          );
+          res.write(
+            `event: response.output_item.done\ndata: ${JSON.stringify({
+              type: "response.output_item.done",
+              output_index: fcOutputIndex,
+              item: fcItem,
+            })}\n\n`,
+          );
+          outputItems.push(fcItem);
+        }
+
+        const finalTotalTokens = totalTokens > 0 ? totalTokens : promptTokens + completionTokens;
+        turns.push({
+          requestModel: options.expectedModel,
+          responseModel,
+          inputTokens: Math.max(0, promptTokens - cachedTokens),
+          cachedInputTokens: cachedTokens,
+          outputTokens: completionTokens,
+          totalTokens: finalTotalTokens,
+        });
+
+        const responseObj = {
+          id: responseId,
+          object: "response",
+          created_at: createdAt,
+          status: "completed",
+          model: responseModel,
+          output: outputItems,
+          usage: {
+            input_tokens: promptTokens,
+            input_tokens_details: { cached_tokens: cachedTokens },
+            output_tokens: completionTokens,
+            output_tokens_details: { reasoning_tokens: 0 },
+            total_tokens: finalTotalTokens,
+          },
+        };
+        res.write(
+          `event: response.completed\ndata: ${JSON.stringify({
+            type: "response.completed",
+            response: responseObj,
+          })}\n\n`,
+        );
+        res.end();
+        return;
+      }
+
+      const text = await upstreamRes.text();
       completionPayload = parseObject(text, "Upstream chat completion response is not JSON");
     }
 
@@ -610,6 +1059,9 @@ export async function startCodexResponsesLoopbackBridge(
       const fn = record(rawTc.function) ? rawTc.function : {};
       const callId = typeof rawTc.id === "string" && rawTc.id ? rawTc.id : `call_${turnIdx}_${idx}`;
       const rawName = typeof fn.name === "string" ? fn.name : "exec_command";
+      const restored = toolNameMap.get(rawName);
+      const restoredName = restored?.name ?? rawName;
+      const restoredNs = restored?.namespace;
       const rawArgs = typeof fn.arguments === "string" ? fn.arguments : JSON.stringify(fn.arguments ?? {});
       if (lastReasoningContent) {
         reasoningByCallId.set(callId, lastReasoningContent);
@@ -618,7 +1070,8 @@ export async function startCodexResponsesLoopbackBridge(
         type: "function_call",
         id: `fc_${turnIdx}_${idx}`,
         call_id: callId,
-        name: rawName,
+        name: restoredName,
+        ...(restoredNs ? { namespace: restoredNs } : {}),
         arguments: rawArgs,
         status: "completed",
       });

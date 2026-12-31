@@ -28,7 +28,7 @@ export interface TaskSpec {
 export type SubAgentEvent =
   | { readonly kind: "planning"; readonly note?: string }
   | { readonly kind: "tool_use_start"; readonly tool: string }
-  | { readonly kind: "tool_use_end"; readonly tool: string; readonly ok: boolean }
+  | { readonly kind: "tool_use_end"; readonly tool: string; readonly ok: boolean; readonly arguments?: Record<string, unknown> }
   | { readonly kind: "text_delta"; readonly text: string }
   | { readonly kind: "model_evidence"; readonly evidence: SubAgentModelEvidence }
   /** terminal — 세션당 정확히 1회. ok=false = 실패/취소/비정상종료. reason = 사람이 읽는 사유(opaque). */

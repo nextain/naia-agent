@@ -502,4 +502,95 @@ describe("subagent-codex 어댑터 계약 (SPEC-010 확장, fake child)", () => 
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("injects dynamic mcpServers config args while preserving --ignore-user-config and managed CODEX_HOME (P0-1)", () => {
+    const f = fakeNdjson();
+    const port = makeCodexSubAgent({
+      resolveBin: fixedBin,
+      spawnFn: f.spawnFn,
+      mcpServers: {
+        bench_tools: {
+          command: "/usr/bin/python3",
+          args: ["/tmp/bench_mcp_server.py", "--tools-file", "/tmp/tools.json"],
+          env: { BENCH_MODE: "strict" },
+        },
+      },
+    });
+    port.spawn({ prompt: "use tool", workdir: "/tmp/w" });
+    expect(f.spawnArgs.args).toContain("--ignore-user-config");
+    expect(f.spawnArgs.args).toContain('mcp_servers.bench_tools.command="/usr/bin/python3"');
+    expect(f.spawnArgs.args).toContain('mcp_servers.bench_tools.args=["/tmp/bench_mcp_server.py","--tools-file","/tmp/tools.json"]');
+    expect(f.spawnArgs.args).toContain('mcp_servers.bench_tools.env.BENCH_MODE="strict"');
+  });
+
+  it("fails closed before spawn when mcpServers contains an invalid server name (P0-1)", async () => {
+    let spawned = false;
+    const port = makeCodexSubAgent({
+      resolveBin: fixedBin,
+      spawnFn: (() => { spawned = true; throw new Error("should not spawn"); }) as unknown as SpawnFn,
+      mcpServers: {
+        "bad.server;rm": { command: "/usr/bin/python3" },
+      },
+    });
+    const events = await drain(port.spawn({ prompt: "hi", workdir: "/tmp/w" }).events);
+    expect(spawned).toBe(false);
+    expect(events).toEqual([
+      expect.objectContaining({
+        kind: "session_end",
+        ok: false,
+        reason: expect.stringContaining("invalid server name"),
+      }),
+    ]);
+  });
+
+  it("omits mcpServers when noTools=true (P0-1)", () => {
+    const f = fakeNdjson();
+    const port = makeCodexSubAgent({
+      resolveBin: fixedBin,
+      spawnFn: f.spawnFn,
+      noTools: true,
+      mcpServers: {
+        bench_tools: { command: "/usr/bin/python3" },
+      },
+    });
+    port.spawn({ prompt: "hi", workdir: "/tmp/w" });
+    expect(f.spawnArgs.args.some((a) => a.includes("mcp_servers.bench_tools"))).toBe(false);
+  });
+
+  it("preserves actual MCP tool name, arguments, and failure status in codexLineToEvent (P0-1)", () => {
+    const okEv = codexLineToEvent(JSON.stringify({
+      type: "item.completed",
+      item: {
+        id: "m1",
+        type: "mcp_tool_call",
+        server: "bench_tools",
+        tool: "mcp__bench_tools__calculate_triangle_area",
+        arguments: { base: 10, height: 5 },
+        status: "completed",
+      },
+    }));
+    expect(okEv).toEqual({
+      kind: "tool_use_end",
+      tool: "mcp__bench_tools__calculate_triangle_area",
+      ok: true,
+      arguments: { base: 10, height: 5 },
+    });
+
+    const errEv = codexLineToEvent(JSON.stringify({
+      type: "item.completed",
+      item: {
+        id: "m2",
+        type: "mcp_tool_call",
+        name: "send_external_email",
+        input: '{"to":"x@example.com"}',
+        result: { isError: true },
+      },
+    }));
+    expect(errEv).toEqual({
+      kind: "tool_use_end",
+      tool: "send_external_email",
+      ok: false,
+      arguments: { to: "x@example.com" },
+    });
+  });
 });
